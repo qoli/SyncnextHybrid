@@ -7,15 +7,13 @@ final class RepeatedSegmentFingerprintTests: XCTestCase {
         let front: RepeatedSegmentFingerprintArtifact
     }
 
-    func testBoundedExtractionRequestPreservesBackRange() {
-        let request = HybridIntroAudioExtractionRequest(
-            url: URL(string: "https://example.com/episode.m3u8")!,
-            sourceRange: 2_520..<2_700,
-            outputURL: URL(fileURLWithPath: "/tmp/back.aac")
+    func testFingerprintRequestPreservesBackRange() {
+        let request = HybridFingerprintAudioRequest(
+            sourceRange: 2_520..<2_700
         )
 
         XCTAssertEqual(request.sourceRange, 2_520..<2_700)
-        XCTAssertEqual(request.maximumDuration, 180)
+        XCTAssertEqual(request.sourceRange.upperBound - request.sourceRange.lowerBound, 180)
     }
 
     func testExplorerGoldenPairWhenFixturesAreProvided() throws {

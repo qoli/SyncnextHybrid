@@ -51,61 +51,6 @@ public enum HybridAudioAnalysisError: Error, Sendable, Equatable, LocalizedError
     }
 }
 
-/// One immutable, selection-bound request for an independent source-time PCM
-/// stream. The selection revision prevents a request captured for an older
-/// audible option from being silently retargeted. The selected audio track ID
-/// is intentionally not part of this request because probe-free native HLS
-/// selections have no FFmpeg stream ID until the independent cursor resolves
-/// the selected rendition.
-public struct HybridAudioAnalysisRequest: Sendable, Equatable {
-    public let audioSelectionRevision: UInt64
-    public let sourceRange: Range<Double>
-
-    public init(
-        audioSelectionRevision: UInt64,
-        sourceRange: Range<Double>
-    ) {
-        self.audioSelectionRevision = audioSelectionRevision
-        self.sourceRange = sourceRange
-    }
-}
-
-enum HybridAudioAnalysisSelectionGate {
-    static func validate(
-        request: HybridAudioAnalysisRequest,
-        sessionRevision: UInt64,
-        snapshot: HybridPlaybackSnapshot
-    ) throws {
-        guard request.audioSelectionRevision == sessionRevision,
-              snapshot.audioSelectionRevision
-                == request.audioSelectionRevision else {
-            throw HybridAudioAnalysisError.audioSelectionChanged
-        }
-    }
-}
-
-public struct HybridAudioAnalysisBuffer: @unchecked Sendable {
-    /// Always mono Float32, 48 kHz, and non-interleaved.
-    public let pcm: AVAudioPCMBuffer
-    /// Exact position on the fixed 48 kHz source sample axis.
-    public let sourceSamplePosition: Int64
-    public let isDiscontinuous: Bool
-
-    public var sourceTime: Double {
-        Double(sourceSamplePosition) / 48_000
-    }
-
-    init(
-        pcm: AVAudioPCMBuffer,
-        sourceSamplePosition: Int64,
-        isDiscontinuous: Bool
-    ) {
-        self.pcm = pcm
-        self.sourceSamplePosition = sourceSamplePosition
-        self.isDiscontinuous = isDiscontinuous
-    }
-}
-
 public enum HybridAudioAnalysisFormat {
     public static let sampleRate: Double = 48_000
 
