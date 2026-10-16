@@ -41,6 +41,7 @@ final class HybridRemoteSourceAdmissionTests: XCTestCase {
         )
         XCTAssertEqual(plan.url, request.url)
         XCTAssertTrue(plan.options.nativeRemoteHLS)
+        XCTAssertTrue(plan.options.heldSourceConnection)
         XCTAssertFalse(plan.options.isLive)
         XCTAssertEqual(
             plan.options.httpHeaders["X-Admission-Fixture"],
@@ -223,6 +224,7 @@ final class HybridRemoteSourceAdmissionTests: XCTestCase {
         )
         XCTAssertFalse(plan.options.nativeRemoteHLS)
         XCTAssertFalse(plan.options.isLive)
+        XCTAssertTrue(plan.options.heldSourceConnection)
     }
 
     func testAdmissionDiagnosticFieldsDescribeTerminalDecision() {

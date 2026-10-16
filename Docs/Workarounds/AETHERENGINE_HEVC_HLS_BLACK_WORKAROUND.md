@@ -97,3 +97,19 @@ The removal gate was completed against AetherEngine 6.4.2 on 2026-08-06.
 The known backward-restart behavior remains outside this workaround and is
 tracked independently; it was explicitly excluded from the 6.4.2 promotion
 decision.
+
+## Hybrid presentation follow-up: 2026-10-16
+
+The old `forceAVKitProxy` admission override survived the removal of patch
+0003. It forced both initial binding and later `currentAVPlayer` publications
+onto the UI proxy even when Aether's remux path supplied a native player.
+The 7.36.0 integration removes that override. HEVC MPEG-TS admission still
+requests the upstream TS-to-fMP4 ingest; Hybrid now binds its published
+`currentAVPlayer` directly. Sources without a native player retain the generic
+AVKit UI proxy. Current acceptance is recorded in the
+[7.36.0 ONE report](../Reports/AETHERENGINE_7.36.0_ONE_VALIDATION_2026-10-15.md).
+
+The native-binding rule is retained after the 2026-10-16 dependency rollback
+to 7.33.2 + unchanged 0005. The rollback restores the source transport and
+pins; it does not restore the legacy HEVC presentation override. The isolated
+0005 comparisons already used this same native presentation rule.

@@ -1,6 +1,6 @@
 # SyncnextHybrid 維護 SOP
 
-更新日期：2026-10-07
+更新日期：2026-10-16
 狀態：Active  
 Owner：SyncnextHybrid
 
@@ -91,8 +91,9 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
      adaptive prefetch。
    - 不關閉 FFmpeg `extension_picky`／`allowed_segment_extensions`，不處理 live、
      fMP4、H.264、加密、不可達或 carriage 不明來源，也不新增播放器 fallback。
-   - 上游若能在 generic URL open 前以相同正向證據完成此 admission，或 FFmpeg
-     提供不降低 extension 安全邊界的正式 query-wrapper 支援，即移除此 Patch。
+   - 上游須同時覆蓋必要 admission 與持續下載／seek 連線生命週期，且在
+     AE#732 修復後通過實際播放驗收，才可再次退役。協議選擇與短 smoke 通過
+     不足以證明慢速大分片及 seek 後續播正常；本次只恢復原樣 Patch，不擴張責任。
 
 FFmpegBuild 的 `series` 目前為空。這些例外只能維持已批准的責任，不得順便加入：
 
@@ -106,6 +107,15 @@ FFmpegBuild 的 `series` 目前為空。這些例外只能維持已批准的責�
 原 `0003-hevc-mpegts-hls-vod-remux-workaround.patch` 已於 AetherEngine 6.4.2
 由上游正式能力取代並移除；[歷史退出證據](Workarounds/AETHERENGINE_HEVC_HLS_BLACK_WORKAROUND.md)
 仍保留於 repository，不得把它重新加入現行 `series`。
+
+`0005` 曾隨 7.36.0 升級候選嘗試退役，但後續持續播放驗收失敗；2026-10-16
+依使用者最新指示恢復 7.33.2 與原樣 0005，等待 AE#732 修復後再驗收升級。
+較早的 AE#733 admission 與 AE#732 HTTP/1.1／連線重用 bounded smoke 結果
+仍是歷史證據，不能視為整段交付、deadline 與 seek 取消行為已完全取代 0005。
+詳見 [7.36.0 ONE 驗收及回退報告](Reports/AETHERENGINE_7.36.0_ONE_VALIDATION_2026-10-15.md)。
+原先把失敗歸因於 FFmpeg segment extension gate 的解釋仍已撤回；恢復的是
+既有凍結 Patch，而非重新採用該因果解釋。
+
 
 ## 3. 新需求的上游侵入 Gate
 
@@ -267,6 +277,53 @@ root commit 只允許包含：
 任何問題沒有證據即不得更新 pin。
 
 ## 8. 決策摘要
+
+### 回退 7.33.2＋原樣 0005；等待 AE#732（2026-10-16）
+
+依使用者明確指示，現行 checkout 恢復 AetherEngine 7.33.2／FFmpegBuild 3.7.0，
+series 恢復 0001／0002／0004／0005；0001 使用原版上下文，0005 內容保持原樣。
+固定 `heldSourceConnection = true`、優先綁定 native AVPlayer 及 smoke 後續觀察
+均予保留，與已測過的隔離 0005 reference 相同。沒有建立或切換 root branch。
+
+既有隔離 checkout、簽名比較 builds 與全部三輪證據保留不動。回退前另保存
+7.36.0 candidate 的 root/index/worktree diffs、已修改及新增檔案、submodule pins
+和完整來源檔案，以便重建候選。上游修好 AE#732 並有適用候選後，才重新驗收
+啟播、seek、至少 120 秒續播、實際畫面及 PCM；不得只根據 HTTP/1.1 日誌
+或較早的短 PASS 退役 0005。此為 deferred upgrade，沒有發布或自動升級。
+
+### 7.36.0 升級候選與固定播放 transport 的驗收經過（已回退）
+
+狀態：升級候選未通過持續播放驗收，已依上述決策回退。後續 ONE native run 在短 smoke 通過後，HTTP/1.1
+ingest timeout，實際畫面停於約 19 秒並轉為 failed；不能以早先的 PASS
+宣告 promotion 完成。依使用者指示保留現場，另建隔離 7.33.2＋原樣 0005
+作為參考基線。三部不同影片的配對對比已完成：第一部 7.36.0 較順、第二部
+兩版未就緒、第三部 7.36.0 HTTP/1.1 timeout 而 0005 持續播放。實際流量均為
+DIRECT，但部分配對的遠端 IP 不同；不能將結果直接歸因於單一 Patch 或
+IPv4／IPv6。完整量測、失敗嘗試及限制見當日驗收報告，promotion 仍未通過。
+依使用者要求，已將三輪數據、整段交付／45 秒 deadline 的影響，以及
+0005 串流交付與 seek 排空保留連線的參考建議回報上游，並重新開啟
+[AE#732](https://github.com/superuser404notfound/AetherEngine/issues/732#issuecomment-6214652051)。
+
+使用者明確批准升級、退役 0005，並批准僅更新 0001 的 `Package.swift`
+上下文以配合 FFmpegBuild 3.7.1；0001 仍只負責 sibling local dependency，
+0002／0004 原樣保留。舊 submodule 內未固化於 series 的 HLS 診斷差異
+已保存 binary diff 與完整修改檔案，再由官方 pin 重建。沒有新增 patched commit。
+
+Hybrid 在 `HybridPlaybackPlan.make` 固定設定
+`LoadOptions.heldSourceConnection = true`，source preparation 保留同一份 options，
+foreground reload 使用 Aether 已保存的 options。診斷應呈現 requested flag；
+實際協議與連線重用由 upstream reader／AE#732 connection 日誌證明。
+在 7.36.0 候選中，這個選項涵蓋 playback reader 與有限 HEVC MPEG-TS HLS ingest；
+回退後 7.33.2 的窄 HLS 路徑由 0005 擁有 transport。
+原生 AVPlayer remote HLS、前置 admission、字幕與獨立音訊分析維持各自的
+network owner；不能由此推論 Hybrid 所有 HTTP traffic 都使用 HTTP/1.1。
+
+本次亦移除舊 HEVC workaround 留下的 `forceAVKitProxy`。來源 admission 仍
+選擇 Aether 的 TS → fMP4 ingest，但 presentation 一律優先使用 upstream
+發布的 `currentAVPlayer`；沒有原生 player 才建立 AVKit UI Proxy。
+初始化及 player 重新發布均採用同一個判斷；實際分流由 route diagnostics
+與書房電視的原 ONE 影片驗收記錄確認。
+
 
 ### 已授權的有限 VOD 清單 fallback（2026-10-03）
 

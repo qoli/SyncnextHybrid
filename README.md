@@ -41,12 +41,33 @@ implementation details.
 - otherwise Hybrid publishes a finite silent black AVPlayer for AVKit controls
   and installs Aether's video surface in `contentOverlayView`.
 
+Finite HEVC MPEG-TS HLS still disables the native remote-HLS bypass so Aether
+can ingest TS into fMP4. This does not force the AVKit UI proxy: the remux
+path's published `currentAVPlayer` is bound directly, using the same rule as
+other native sessions. Route diagnostics report player presence and whether a
+proxy was created.
+
 On the native route, Aether's published `AVPlayer` remains the native playback
 timeline. On the proxy route, the HLS Proxy Server owns the AVKit-visible
 duration, playhead, rate, seek generation, and waiting state; Aether remains
 the controlled renderer and media-material provider. AVKit user navigation
 uses an explicit fast path to notify Aether immediately while preserving the
 same Server generation and acknowledgement gate.
+
+Hybrid always enables Aether's `LoadOptions.heldSourceConnection` in its
+playback plan. Preparation preserves the option and foreground reload retains
+Aether's loaded options. On the restored 7.33.2 baseline, query-wrapped finite
+HEVC MPEG-TS HLS uses the unchanged `0005` reader-owned HTTP/1.1 transport:
+sequential segments, streamed body delivery and response draining across
+reader-generation changes. The public option alone does not supply the later
+AE#732 HLS transport in this version. Admission diagnostics expose the flag;
+0005's `query-wrapper fetch_finished` reports protocol and connection reuse.
+Native AVPlayer binding remains preferred whenever Aether publishes a player.
+
+The option's scope is the playback reader and that finite HEVC HLS ingest.
+Native AVPlayer remote HLS, source-admission requests, subtitles and
+independent audio analysis retain their own network owners and protocol
+selection. It is not a global HTTP version setting.
 
 Hybrid has an explicitly authorized manifest fallback for direct finite HLS
 VOD media playlists whose `EXT-X-TARGETDURATION` is smaller than the rounded
@@ -187,18 +208,29 @@ push a patched AetherEngine or FFmpegBuild submodule.
 
 Current code baseline:
 
-- `Versions.env` pins AetherEngine `7.28.3`
-  (`3cc256a0c1b9d9ec5302fac3f48b3c04cb9ab3e5`) and FFmpegBuild `3.6.0`
-  (`fda08325455bc12c112b5b82d014b98fa0fee0be`).
+The current checkout has been returned to **7.33.2 + unchanged 0005** at the
+user's request. The 7.36.0 promotion did not pass sustained-playback acceptance;
+[AE#732 was reopened](https://github.com/superuser404notfound/AetherEngine/issues/732#issuecomment-6214652051)
+with the three-title paired results. The existing isolated reference, signed
+comparison builds, raw evidence and a complete 7.36.0 candidate snapshot are
+retained. Upgrade acceptance is deferred until the upstream transport fix is
+available; protocol/reuse logs alone do not retire 0005.
+
+- `Versions.env` pins AetherEngine `7.33.2`
+  (`e7afcfad3973426a6ffff31fc111f6b1e5078061`) and FFmpegBuild `3.7.0`
+  (`9baf6d00611548ddfbbabda19493d9ff36d336c1`).
 - `Package.swift` requires tvOS 18 and macOS 15. Playback integration remains
   tvOS-only; macOS supports the non-playback package and test surfaces.
-- The active AetherEngine series is exactly `0001`, `0002`, and `0004`.
-  Historical `0003` was removed after AetherEngine 6.4.2 superseded it.
-- [AetherEngine 7.28.3 — promoted on 2026-10-07](Docs/Reports/AETHERENGINE_7.28.3_UPSTREAM_VALIDATION_2026-10-07.md)
+- The active AetherEngine series is exactly `0001`, `0002`, `0004`, and `0005`.
+  The original 0001 context and exact 0005 were restored without porting or
+  rewriting. Historical `0003` remains superseded by 6.4.2.
+- [AetherEngine 7.36.0 — ONE acceptance and integration evidence](Docs/Reports/AETHERENGINE_7.36.0_ONE_VALIDATION_2026-10-15.md)
 
 Historical validation reports describe their dated candidates, not the current
 repository state:
 
+- [AetherEngine 7.33.2](Docs/Reports/AETHERENGINE_7.33.2_UPSTREAM_VALIDATION_2026-10-10.md)
+- [AetherEngine 7.28.3](Docs/Reports/AETHERENGINE_7.28.3_UPSTREAM_VALIDATION_2026-10-07.md)
 - [AetherEngine 6.74.0](Docs/Reports/AETHERENGINE_6.74.0_UPSTREAM_VALIDATION_2026-09-09.md)
 - [AetherEngine 6.4.2](Docs/Reports/AETHERENGINE_6.4.2_UPSTREAM_VALIDATION_2026-08-06.md)
 - [AetherEngine 5.20.6 — blocked, not promoted](Docs/Reports/AETHERENGINE_5.20.6_UPSTREAM_VALIDATION_2026-07-25.md)

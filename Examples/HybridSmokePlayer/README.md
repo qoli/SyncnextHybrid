@@ -16,6 +16,15 @@ a diagnostic exception. This does not change the production boundary:
 Syncnext still links and imports only `SyncnextHybrid`. The app does not edit
 SyncnextHybrid's public interface, AetherEngine, FFmpegBuild, or any Patch.
 
+`hybridAVKit` uses Hybrid's fixed `heldSourceConnection = true` playback
+policy. The direct `aetherEngine` baseline retains upstream defaults, so it
+remains a separate control. Actual HTTP/1.1 and cross-segment reuse are
+verified from 0005's `query-wrapper fetch_finished` protocol/reuse fields on
+the restored 7.33.2 baseline, or AE#732 connection logs on the preserved
+7.36.0 candidate. This does not prescribe protocol selection for native
+AVPlayer HLS or separate analysis requests. Upgrade acceptance is deferred
+until AE#732 is fixed; the isolated builds and comparison evidence are retained.
+
 ## Smoke contract
 
 Every run uses one explicit seekable VOD URL and the same bounded contract:
@@ -174,6 +183,13 @@ The console emits one-line, sorted JSON records prefixed with
 phase, media time, duration, checkpoints, and the terminal result. Aether
 records also include `aether_backend` and `aether_current_avplayer`. Records do
 not include the source URL, query, or HTTP header values.
+
+Hybrid mode continues emitting `playback_observation` snapshots about once a
+second and on phase changes after the short smoke result. A later player
+failure emits `run_failed` with `stage=post_smoke_observation` and changes the
+visible result to FAIL. This observation does not pause, seek or retry the
+player. A short `run_passed` therefore remains distinct from sustained
+playback acceptance.
 
 Examples of required terminal events:
 

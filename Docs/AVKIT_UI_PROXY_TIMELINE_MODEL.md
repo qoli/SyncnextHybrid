@@ -187,6 +187,13 @@ thumbnail 分析的 video track。
 
 ## 7. Native AVPlayer route 的隔離
 
+Presentation route 只依 AetherEngine 是否發布 `currentAVPlayer` 決定。
+有限 HEVC MPEG-TS HLS 的 `nativeRemoteHLS=false` 是 TS → fMP4 ingest 選項，
+不再強制建立 AVKit UI Proxy。上游 remux 發布原生 AVPlayer 時，Hybrid 直接
+綁定同一個 player；只有沒有原生 player 的來源才建立 Proxy。
+`SYNCNEXT_HYBRID_ROUTE event=selected` 記錄實際 route、原生 player 是否存在及
+Proxy 是否建立，與 source admission 分開觀察。
+
 `HybridPlaybackSession` 在兩個 route 都會成為 `AVPlayerViewController` 的
 delegate，但快速通道只允許 `snapshot.route == .avKitProxy`：
 

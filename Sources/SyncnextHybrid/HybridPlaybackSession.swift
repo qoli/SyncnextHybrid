@@ -41,7 +41,6 @@ public final class HybridPlaybackSession:
     private let engine: AetherEngine
     private let surface: AetherPlayerView
     private let proxyContext: ProxyContext?
-    private let forceAVKitProxy: Bool
     private let sourceAdmission: HybridRemoteSourceAdmission
     private var manifestFallbackServer: HybridHLSManifestServer?
     private var proxyTimeline: HybridHLSTimelineProxy {
@@ -122,7 +121,6 @@ public final class HybridPlaybackSession:
                 httpHeaders: request.httpHeaders
             )
         sourceAdmission = admission
-        forceAVKitProxy = admission.requiresAetherHLSVODRemux
         let originalPlan = HybridPlaybackPlan.make(
             request: request,
             externalSubtitles: externalSubtitles,
@@ -156,8 +154,8 @@ public final class HybridPlaybackSession:
                 + HybridPlaybackPlan.sourceID(request.url) + " "
                 + "\(plan.diagnosticFields) "
                 + "nativeRemoteHLS=\(plan.options.nativeRemoteHLS) "
-                + "isLive=\(plan.options.isLive) "
-                + "forceAVKitProxy=\(forceAVKitProxy)"
+                + "heldSourceConnection=\(plan.options.heldSourceConnection) "
+                + "isLive=\(plan.options.isLive)"
         )
         do {
             try await engine.load(
@@ -188,8 +186,7 @@ public final class HybridPlaybackSession:
         }
 
         let initialRoute: HybridPlaybackRoute
-        if let nativePlayer = engine.currentAVPlayer,
-           !forceAVKitProxy {
+        if let nativePlayer = engine.currentAVPlayer {
             proxyContext = nil
             avPlayer = nativePlayer
             initialRoute = .nativeAVPlayer
@@ -219,6 +216,13 @@ public final class HybridPlaybackSession:
             initialRoute = .avKitProxy
             lastNativePlayerIdentity = nil
         }
+        HybridDiagnosticEmitter.emit(
+            "SYNCNEXT_HYBRID_ROUTE "
+                + "session=\(diagnosticsID) event=selected "
+                + "route=\(initialRoute) "
+                + "nativePlayerPresent=\(engine.currentAVPlayer != nil) "
+                + "proxyCreated=\(proxyContext != nil)"
+        )
         snapshot = Self.makeSnapshot(
             engine: engine,
             route: initialRoute,
@@ -929,7 +933,7 @@ public final class HybridPlaybackSession:
         }
         let oldRoute = snapshot.route
         let newRoute: HybridPlaybackRoute
-        if let player, !forceAVKitProxy {
+        if let player {
             let newIdentity = ObjectIdentifier(player)
             lastNativePlayerIdentity = newIdentity
             avPlayer = player

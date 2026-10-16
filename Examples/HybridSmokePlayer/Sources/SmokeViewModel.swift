@@ -1695,6 +1695,8 @@ final class SmokeViewModel: ObservableObject {
     ) {
         eventTask?.cancel()
         eventTask = Task { [weak self] in
+            var lastObservationTime: TimeInterval?
+            var lastObservationPhase: String?
             for await event in playbackSession.events {
                 guard let self, !Task.isCancelled else {
                     return
@@ -1702,6 +1704,44 @@ final class SmokeViewModel: ObservableObject {
                 switch event {
                 case .snapshot(let snapshot):
                     self.updateSnapshot(snapshot)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let phase = snapshot.phase.smokeName
+                    if lastObservationPhase != phase
+                        || lastObservationTime.map({ now - $0 >= 1 }) != false {
+                        emitter.emit(
+                            "playback_observation",
+                            metrics: emitter.metrics(
+                                for: snapshot,
+                                extra: [
+                                    "controller_binding":
+                                        self.playerViewController.player
+                                            === playbackSession.avPlayer
+                                        ? "matched" : "mismatched",
+                                ]
+                            )
+                        )
+                        lastObservationTime = now
+                        lastObservationPhase = phase
+                    }
+                    if case .failed(let message) = snapshot.phase,
+                       self.runState == .passed {
+                        self.runState = .failed
+                        let failure = SmokeFailure.playerFailed(message)
+                        self.statusMessage = emitter.redactor.sanitize(
+                            failure.localizedDescription
+                        )
+                        emitter.emit(
+                            "run_failed",
+                            metrics: emitter.metrics(
+                                for: snapshot,
+                                extra: [
+                                    "stage": "post_smoke_observation",
+                                    "error_code": failure.code,
+                                    "message": failure.localizedDescription,
+                                ]
+                            )
+                        )
+                    }
                 case .playerBindingChanged(let route):
                     emitter.emit(
                         "player_binding_changed",

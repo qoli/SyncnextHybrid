@@ -109,6 +109,7 @@ final class HybridHLSManifestFallbackTests: XCTestCase {
         XCTAssertTrue(prepared.plan.options.nativeRemoteHLS)
         XCTAssertFalse(prepared.plan.options.isLive)
         XCTAssertEqual(prepared.plan.options.httpHeaders, request.httpHeaders)
+        XCTAssertTrue(prepared.plan.options.heldSourceConnection)
         XCTAssertEqual(try HybridFingerprintAudioProviderResolver.resolve(admission: admission), .independentRemoteHLS)
 
         let session = URLSession(configuration: .ephemeral)

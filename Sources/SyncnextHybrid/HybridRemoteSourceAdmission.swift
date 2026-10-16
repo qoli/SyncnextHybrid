@@ -509,7 +509,7 @@ struct HybridPlaybackPlan {
             url = request.url
             sourceResolution = .original
         }
-        let options = LoadOptions(
+        var options = LoadOptions(
             httpHeaders: request.httpHeaders,
             isLive: admission.isLiveHLS,
             nativeRemoteHLS:
@@ -521,6 +521,9 @@ struct HybridPlaybackPlan {
             externalSubtitles: externalSubtitles,
             autoplay: false
         )
+        // Keep Aether's playback reader and finite HEVC HLS ingest on the
+        // upstream persistent HTTP/1.1 transport (AE#732).
+        options.heldSourceConnection = true
         return Self(
             url: url,
             options: options,
