@@ -47,7 +47,7 @@ final class HybridSubtitleOverlayView: UIView {
                 label.numberOfLines = 0
                 label.accessibilityIdentifier = "SyncnextHybrid.SubtitleText"
                 label.layer.shadowColor = UIColor.black.cgColor
-                label.layer.shadowOpacity = 0.68
+                label.layer.shadowOpacity = 0.86
                 label.layer.shadowOffset = CGSize(width: 0, height: 6)
                 label.layer.shadowRadius = 12
                 label.layer.masksToBounds = false

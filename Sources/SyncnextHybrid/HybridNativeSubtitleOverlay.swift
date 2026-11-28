@@ -27,7 +27,7 @@ final class HybridNativeSubtitleOverlay: UIView, AVPlayerItemLegibleOutputPushDe
         label.textAlignment = .center
         label.accessibilityIdentifier = "SyncnextHybrid.NativeSubtitleText"
         label.layer.shadowColor = UIColor.black.cgColor
-        label.layer.shadowOpacity = 0.68
+        label.layer.shadowOpacity = 0.86
         label.layer.shadowOffset = CGSize(width: 0, height: 6)
         label.layer.shadowRadius = 12
         addSubview(label)

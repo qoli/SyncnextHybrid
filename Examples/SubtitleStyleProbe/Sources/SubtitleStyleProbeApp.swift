@@ -58,7 +58,7 @@ final class SubtitleStyleProbeController: UIViewController {
             y: 210,
             strokeWidth: -2.0
         )
-        addReference(title: "B · 實心白字＋黑色陰影（0.68 · y 6 · r 12）", y: 475, strokeWidth: nil)
+        addReference(title: "B · 實心白字＋黑色陰影（0.86 · y 6 · r 12）", y: 475, strokeWidth: nil)
         let production = makeLabel("C · 正式 renderer：已採用 B ＋指定陰影", size: 24)
         production.frame = CGRect(x: 80, y: 735, width: 1700, height: 40)
         view.addSubview(production)
@@ -103,7 +103,7 @@ final class SubtitleStyleProbeController: UIViewController {
             attributes[.strokeColor] = UIColor.black
         } else {
             label.layer.shadowColor = UIColor.black.cgColor
-            label.layer.shadowOpacity = 0.68
+            label.layer.shadowOpacity = 0.86
             label.layer.shadowOffset = CGSize(width: 0, height: 6)
             label.layer.shadowRadius = 12
             label.layer.masksToBounds = false

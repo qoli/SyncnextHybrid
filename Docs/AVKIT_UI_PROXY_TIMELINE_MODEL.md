@@ -39,7 +39,7 @@ UI Proxy 在 seek、pause、buffering、thumbnail 與實機驗收上的微調經
 `avKitProxy`，不依賴 video surface 是否掛載。文字、rich-text 的顏色與強調、
 ASS alignment／position 及 bitmap 的 canvas geometry 均由 decoded cue 交付。
 未指定顏色的文字採用 Probe 的 B 樣式：實心白字，不帶 stroke attributes。
-文字 layer 後方加黑色陰影，opacity 0.68、offset (0, 6)、radius 12，確保
+文字 layer 後方加黑色陰影，opacity 0.86、offset (0, 6)、radius 12，確保
 淺色背景可讀，同時避免 attributed stroke 讓中文字形呈現空心／浮雕。樣式迭代用
 `Examples/SubtitleStyleProbe`，直接編譯同一份正式 renderer 與固定 cue。
 

@@ -5,7 +5,7 @@
 
 - A 保留單次 attributed stroke，便於重現字身發黑／空心的問題。
 - B 是已選定的實心白字，不加描邊；文字圖層後方加黑色陰影，
-  opacity 0.68、offset (0, 6)、radius 12。
+  opacity 0.86、offset (0, 6)、radius 12。
 - C 直接編譯正式 `HybridSubtitleOverlayView.swift` 與
   `HybridSubtitlePresentation.swift`，不是另一份字幕 renderer。
 
