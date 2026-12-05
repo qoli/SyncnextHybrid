@@ -1,6 +1,6 @@
 # SyncnextHybrid 維護 SOP
 
-更新日期：2026-11-24
+更新日期：2026-12-05
 狀態：Active  
 Owner：SyncnextHybrid
 
@@ -87,6 +87,8 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
    - 2026-11-22 批准擴充現有 Patch，加上可選、同步的逐段 PCM 回呼。reader 在同一
      worker 套用時間軸過濾後交付片段。Hybrid 持有重取樣器與指紋狀態，在整窗覆蓋及
      session 驗證通過後使用結果。上游提供同等的可取消逐段 PCM API 時可退役此回呼。
+   - 2026-12-05 批准為 7.78.0 最小相容重整。保留上游分片 lineage 與 session parking，
+     音訊 source shift 隨同一份 sealed bytes 保存、接管與清理，不改寫播放 consumer target。
    - 非 loopback route、音軌缺失、cache 不完整或 session 改變均明確失敗，
      不回退至獨立來源下載。
 4. `0007-media-request-diagnostics.patch`
@@ -123,8 +125,14 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
      Hybrid 負責畫格持有、時鐘讀取及過期資料釋放；VT、顯示與字幕疊層留在 App。
    - 每次升級須重驗排序、seek 世代、移除回呼與 load／stop 的重新掛接。上游提供
      等效唯讀畫格 API 後移除此 Patch；介面缺失時明確不可用，不擷取黑色 Proxy。
-   - `Versions.env` 同步既有已提交的 Aether gitlink `6128e35aecaaf5131eb5ccf68af59c2871ddc64a`，
-     保留目前已整合的 probe bitrate API，避免 Patch runner 退回舊的 `3cfe848`。
+   - 2026-11-28 曾將 `Versions.env` 同步至既有 Aether gitlink `6128e35a` 以保留碼率
+     API；自 7.78.0 起由 `0014` 保存該 API，pin 回到官方 release。
+9. `0014-probe-bitrates.patch`
+   - 依使用者 2026-12-05 明確批准，將既有 gitlink 中獨立的 `6128e35a` commit
+     保存為可重播 Patch，讓 pin 回到官方 release，而不遺失原有碼率 Probe API。
+   - 只提供 `SourceProbe.videoBitrate`／`containerBitrate` 及原有 FFmpeg 取值和測試；
+     不新增讀源、封包計數、估算或 transport 行為。零值仍代表未知。
+   - 上游正式 release 提供同等欄位與語意後退役此 Patch。
 
 `0010-subtitle-bitmap-storage.patch` 自 7.62.1 起退役。Hybrid 使用上游 RGBA 儲存，
 並在載入前設定 0 秒字幕偏移。見第 8 節及 [#929 真機驗證](https://github.com/superuser404notfound/AetherEngine/issues/929)。
@@ -312,6 +320,51 @@ root commit 只允許包含：
 任何問題沒有證據即不得更新 pin。
 
 ## 8. 決策摘要
+
+### 套用 AetherEngine 7.78.0（2026-12-05）
+
+決定：`Approved minimal Patch`。使用者先要求核對子模組本地修改，再批准重整
+`0001`、`0004`、`0007`，完成 Hybrid／App 建置、測試與播放驗證後更新正式 pin。
+App 建置發現既有碼率 API 未包含於官方 release 後，使用者另批准將其保存為
+`0014-probe-bitrates.patch`，不刪除既有功能或更改碼率判定。
+
+- 升版前以臨時 Git index 從 `6128e35aecaaf5131eb5ccf68af59c2871ddc64a`
+  重放全部八份 Patch。28 個受影響的程式碼、manifest 與測試檔案完全吻合，包含
+  未追蹤的新檔；唯一額外差異是 `Package.resolved` 移除本機 FFmpegBuild 的遠端 pin
+  與更新 origin hash，其他依賴 pin 不變。未提交的程式碼無遺漏 Patch。
+  此核對不等於 gitlink 已是官方 release：App 建置進一步確認 `6128e35a` 是以
+  官方 7.70.0 為父節點的獨立碼率 Probe commit，不在官方 7.78.0 或目前 main
+  的祖先上；保留其 API 需要另行保存為 Patch。
+- 官方 Latest [7.78.0](https://github.com/superuser404notfound/AetherEngine/releases/tag/7.78.0)
+  解析為 `be269bb8ce92bd983bb9210636accbbc88060b70`；其未套 Patch manifest 要求
+  FFmpegBuild 3.19.3，官方 tag 解析為 `719c466b737f227b491a3a2c63083dbac1969336`。
+  不追隨 release 之後的 main commits。
+- `0001` 仍只選用 sibling FFmpegBuild；`0004` 保留新 `lineage` 參數，並將既有
+  audio source shift 隨 parking 分片交付及清理；`0007` 保留新的 request session
+  選擇，僅重掛原有診斷。其餘五份 Patch bytes 與套用順序不變。
+- 正式 checkout 的 `Scripts/apply-patches.sh` 完整連跑兩輪，resolve、build、Hybrid
+  190 項測試（4 項缺少外部 fixture 跳過、0 失敗）及 generic tvOS 建置均通過。
+  兩輪官方 HEAD、source tree 與 diff hash 一致，Aether tree 為
+  `c886785791f109153f2e32d76ca6b5403b2a29ea`，與候選驗收版相同。兩個 submodule
+  維持官方 remote 與 detached HEAD，沒有建立 patched commit；依賴圖只有一份 local FFmpegBuild。
+- Aether 焦點測試共 89 項通過，涵蓋快取／parking／resident-run、音訊 tap、HTTP 光碟
+  Range、媒體請求診斷、軟解畫格 observer 及碼率 Probe。新增 parking 回歸核對同一份
+  分片 bytes 的 source shift 隨保留、接管、重寫及 recut 清理，不遺失或套用舊時間軸。
+- Syncnext App 在候選及正式 checkout 均完成 Debug／arm64／generic tvOS Simulator 建置，
+  無需修改 App 原始碼。既有 production／Debug 直接 `import AetherEngine` 未在本輪整理；本輪
+  沒有新增直接 SDK 依賴，不能將建置成功記為已滿足「App 只 import Hybrid」的邊界要求。
+- `SyncNext Data` tvOS 27.2 在最終九份 Patch 的同一 tree 通過原生 HLS 播放與
+  `independentRemoteHLS` PCM（2–5 秒），以及 AV1 AVKit proxy 播放與
+  `independentDemuxer` PCM（147–150 秒）。兩者各取得 143,999 frames、0 次中段
+  不連續；122 秒跳轉誤差分別為 0 與 0.031 秒，跳轉前後均恢復媒體時鐘前進。
+- H.264 MKV 的 native-route 斷言未通過；獨立 Aether baseline 確認該 Simulator
+  實際選用 software 且沒有 AVPlayer，保留原失敗紀錄，未強制換路由重跑成通過。
+  因而 cache PCM 播放路徑未驗收；近片尾 PCM 使用 harness 既有 `.front` request，
+  不代表實際執行 `.back` resolver。片尾選擇策略另由 Hybrid tests 驗證。
+  本輪沒有書房電視、HDMI／HDR／FEL／APAC 或原 ISO 長時間連播驗收；先前已知失敗不改記通過。
+- 本輪可重播證據與日誌位於 `.build/Upstream778/`；升版前修改來源核對位於
+  `.build/Upstream778Inspection/local-patch-audit.json`。最終 Simulator 證據位於
+  `.build/Upstream778/smoke-final/acceptance.json`，原 MKV 失敗保留在 `smoke/acceptance.json`。
 
 ### 套用 AetherEngine 7.70.0（2026-11-19）
 

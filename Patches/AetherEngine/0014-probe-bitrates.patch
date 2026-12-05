@@ -1,0 +1,104 @@
+diff --git a/Sources/AetherEngine/AetherEngine+Probe.swift b/Sources/AetherEngine/AetherEngine+Probe.swift
+index c2eac3d2..b3ff5bee 100644
+--- a/Sources/AetherEngine/AetherEngine+Probe.swift
++++ b/Sources/AetherEngine/AetherEngine+Probe.swift
+@@ -374,6 +374,7 @@ extension AetherEngine {
+         var detectedCodecID: AVCodecID = AV_CODEC_ID_NONE
+         var width: Int32 = 0
+         var height: Int32 = 0
++        var videoBitrate: Int64 = 0
+         var dvProfileNum: Int? = nil
+         var dvBLCompatID: Int? = nil
+         var streamFormat: VideoStreamFormat? = nil
+@@ -384,6 +385,7 @@ extension AetherEngine {
+             detectedCodecID = stream.pointee.codecpar.pointee.codec_id
+             width = stream.pointee.codecpar.pointee.width
+             height = stream.pointee.codecpar.pointee.height
++            videoBitrate = demuxer.declaredBitrate(stream: stream)
+             let dvRecord = Self.dvConfig(stream: stream)
+             dvProfileNum = dvRecord?.profile
+             dvBLCompatID = dvRecord?.blCompatID
+@@ -419,7 +421,9 @@ extension AetherEngine {
+             subtitleTracks: demuxer.subtitleTrackInfos(),
+             metadata: demuxer.mediaMetadata(),
+             isLive: isLive,
+-            videoStreamFormat: streamFormat
++            videoStreamFormat: streamFormat,
++            videoBitrate: videoBitrate,
++            containerBitrate: max(0, demuxer.bitRate)
+         )
+     }
+ 
+diff --git a/Sources/AetherEngine/PlayerState.swift b/Sources/AetherEngine/PlayerState.swift
+index bf7af899..743459f8 100644
+--- a/Sources/AetherEngine/PlayerState.swift
++++ b/Sources/AetherEngine/PlayerState.swift
+@@ -1607,6 +1607,12 @@ public struct SourceProbe: Sendable {
+     public let videoHeight: Int32
+     /// Snapped to a standard rate (23.976, 24, 25, ...). nil when not advertised.
+     public let videoFrameRate: Double?
++    /// Declared primary-video stream bitrate, using the same codecpar/BPS metadata
++    /// as a loaded session. Zero means unavailable; this is not measured throughput.
++    public let videoBitrate: Int64
++    /// libavformat's container bitrate (all streams plus overhead), or zero when
++    /// unavailable. It may be estimated by the demuxer; it is not a video bitrate.
++    public let containerBitrate: Int64
+     public let isDolbyVision: Bool
+     /// Dolby Vision profile number (5, 7, 8, 10) read from the dvcC/dvvC configuration record; nil when not DV.
+     public let dvProfile: Int?
+@@ -1677,8 +1683,12 @@ public struct SourceProbe: Sendable {
+         subtitleTracks: [TrackInfo],
+         metadata: MediaMetadata = MediaMetadata(title: nil, artist: nil, album: nil, artworkData: nil),
+         isLive: Bool = false,
+-        videoStreamFormat: VideoStreamFormat? = nil
++        videoStreamFormat: VideoStreamFormat? = nil,
++        videoBitrate: Int64 = 0,
++        containerBitrate: Int64 = 0
+     ) {
++        self.videoBitrate = videoBitrate
++        self.containerBitrate = containerBitrate
+         self.videoStreamFormat = videoStreamFormat
+         self.url = url
+         self.durationSeconds = durationSeconds
+diff --git a/Tests/AetherEngineTests/SourceProbeBitrateTests.swift b/Tests/AetherEngineTests/SourceProbeBitrateTests.swift
+new file mode 100644
+index 00000000..e4f1cc14
+--- /dev/null
++++ b/Tests/AetherEngineTests/SourceProbeBitrateTests.swift
+@@ -0,0 +1,36 @@
++import Foundation
++import Testing
++@testable import AetherEngine
++
++@Suite("Source probe bitrates")
++struct SourceProbeBitrateTests {
++    @Test("MP4 stream metadata and the total container rate stay distinct")
++    func mp4Rates() throws {
++        let data = try #require(Data(base64Encoded: HDR10PlusProbeIntegrationTests.hdr10Base64,
++                                     options: .ignoreUnknownCharacters))
++        let probe = try AetherEngine.probe(source: .custom(DataIOReader(data: data), formatHint: "mp4"))
++        // 38 bytes of video over 0.2 s. Container headers are additional bytes.
++        #expect(probe.videoBitrate == 1_520)
++        #expect(probe.containerBitrate > probe.videoBitrate)
++    }
++
++    @Test("Additional HDR inspection preserves stream bitrate metadata")
++    func detailRates() throws {
++        let data = try #require(Data(base64Encoded: HDR10PlusProbeIntegrationTests.hdr10PlusBase64,
++                                     options: .ignoreUnknownCharacters))
++        let probe = try AetherEngine.probe(source: .custom(DataIOReader(data: data), formatHint: "mp4"),
++                                           detecting: [.hdr10Plus, .atmos])
++        #expect(probe.carriesHDR10PlusMetadata)
++        #expect(probe.videoBitrate == 7_360)
++        #expect(probe.containerBitrate > probe.videoBitrate)
++    }
++
++    @Test("Audio-only content has no invented video bitrate")
++    func audioOnly() throws {
++        let data = try #require(Data(base64Encoded: AtmosDetectionProbeIntegrationTests.eac3PlainBase64,
++                                     options: .ignoreUnknownCharacters))
++        let probe = try AetherEngine.probe(source: .custom(DataIOReader(data: data), formatHint: "mp4"))
++        #expect(probe.videoBitrate == 0)
++        #expect(probe.audioTracks.first?.bitrate == 64_000)
++    }
++}

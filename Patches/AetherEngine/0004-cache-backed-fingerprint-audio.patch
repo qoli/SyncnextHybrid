@@ -370,12 +370,12 @@ index 00000000..00f46aa8
 +    }
 +}
 diff --git a/Sources/AetherEngine/Video/HLSSegmentProducer.swift b/Sources/AetherEngine/Video/HLSSegmentProducer.swift
-index 9630dc4e..abd2cccc 100644
+index 9782da8d..04e65f95 100644
 --- a/Sources/AetherEngine/Video/HLSSegmentProducer.swift
 +++ b/Sources/AetherEngine/Video/HLSSegmentProducer.swift
-@@ -928,6 +928,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
-     private var videoShiftPts: Int64 = Int64.min
-     private var audioShiftPts: Int64 = Int64.min
+@@ -932,6 +932,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
+     /// AE#1109: set once this producer adopted a segment; the first one opened its epoch.
+     private var adoptedFirstSegment = false
  
 +    /// Translation from the muxed fragment's audio PTS back to the source audio PTS. It is sampled
 +    /// at each adoption because producer restarts and folded epochs may use different shifts.
@@ -390,28 +390,28 @@ index 9630dc4e..abd2cccc 100644
      /// Max segments ahead of AVPlayer's highest fetched segment. Historically a constant (cut from 20 to
      /// 10; 4K HEVC ~10 MB/seg = 200 MB old buffer); now per session from `LoadOptions.forwardBufferSegments`
      /// via `HLSVideoEngine.forwardWindowSegments`. MUST equal the SegmentCache's forwardWindow so the muxer
-@@ -2592,7 +2602,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
-             cache.adopt(index: currentMuxerSegmentIndex,
+@@ -2600,7 +2610,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                          stagingPath: path,
                          byteCount: bytesWritten,
--                        videoReach: takeVideoReach(forSegmentIndex: currentMuxerSegmentIndex))
-+                        videoReach: takeVideoReach(forSegmentIndex: currentMuxerSegmentIndex),
+                         videoReach: takeVideoReach(forSegmentIndex: currentMuxerSegmentIndex),
+-                        lineage: takeLineage())
++                        lineage: takeLineage(),
 +                        audioSourceShiftSeconds: audioSourceShiftSeconds)
              // AE#286: per-epoch head. cache.highestStoredIndex is monotonic across restarts and would
              // credit this pump with the previous epoch's production.
              pumpEpochHighestStored = max(pumpEpochHighestStored, currentMuxerSegmentIndex)
-@@ -2845,7 +2856,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
-             )
+@@ -2954,7 +2965,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
              cache.adopt(index: idx, stagingPath: result.path,
                          byteCount: result.bytesWritten,
--                        videoReach: takeVideoReach(forSegmentIndex: idx))
-+                        videoReach: takeVideoReach(forSegmentIndex: idx),
+                         videoReach: takeVideoReach(forSegmentIndex: idx),
+-                        lineage: takeLineage())
++                        lineage: takeLineage(),
 +                        audioSourceShiftSeconds: audioSourceShiftSeconds)
              if isLive {
                  reportLiveSegmentFinalized(index: idx, nextIndex: nil)
              } else if onSequentialSegmentFinalized != nil {
 diff --git a/Sources/AetherEngine/Video/SegmentCache.swift b/Sources/AetherEngine/Video/SegmentCache.swift
-index 98291808..8c0bf1cf 100644
+index 155f6de6..e61f4159 100644
 --- a/Sources/AetherEngine/Video/SegmentCache.swift
 +++ b/Sources/AetherEngine/Video/SegmentCache.swift
 @@ -71,6 +71,10 @@ final class SegmentCache: @unchecked Sendable {
@@ -425,7 +425,7 @@ index 98291808..8c0bf1cf 100644
  
      /// Progressive delivery: the segments a producer is writing right now, index to staging file.
      /// Registered when the producer opens the segment (`beginInProgress`), removed when it is
-@@ -106,6 +110,10 @@ final class SegmentCache: @unchecked Sendable {
+@@ -108,6 +112,10 @@ final class SegmentCache: @unchecked Sendable {
      /// Declared by provider at top of each mediaSegment(at:); non-monotonic (backward scrub is valid).
      private var currentTargetIndex: Int = -1
  
@@ -436,7 +436,7 @@ index 98291808..8c0bf1cf 100644
      /// Lowest index of the consumer's current uninterrupted fetch sequence, and the highest index it has
      /// reached in it. A seek flushes the consumer's buffer, so only within one sequence does everything
      /// between the playhead and the target sit in that buffer, which is what
-@@ -394,6 +402,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -410,6 +418,7 @@ final class SegmentCache: @unchecked Sendable {
              residentSetChanged = superseded == nil
              if let superseded { supersededFile = superseded }
              entryBytes[index] = data.count
@@ -444,35 +444,74 @@ index 98291808..8c0bf1cf 100644
              _totalBytes += data.count
              if index > _highestStoredIndex { _highestStoredIndex = index }
              _totalStoredCount &+= 1
-@@ -417,7 +426,8 @@ final class SegmentCache: @unchecked Sendable {
-     /// `videoReach` (AE#412) is what this segment's video offers a cold arrival; nil leaves the
+@@ -435,7 +444,7 @@ final class SegmentCache: @unchecked Sendable {
      /// previous claim in place only if the index is re-adopted without one, which no caller does.
      @discardableResult
--    func adopt(index: Int, stagingPath: URL, byteCount: Int, videoReach: VideoReach? = nil) -> Bool {
-+    func adopt(index: Int, stagingPath: URL, byteCount: Int, videoReach: VideoReach? = nil,
-+               audioSourceShiftSeconds: Double? = nil) -> Bool {
+     func adopt(index: Int, stagingPath: URL, byteCount: Int, videoReach: VideoReach? = nil,
+-               lineage: SegmentLineage? = nil) -> Bool {
++               lineage: SegmentLineage? = nil, audioSourceShiftSeconds: Double? = nil) -> Bool {
          let fileURL = nextSegmentFileURL(index: index)
          var renameOK: Bool
          do {
-@@ -476,6 +486,9 @@ final class SegmentCache: @unchecked Sendable {
-             // AE#412: the claim describes THESE bytes, so a re-adoption replaces it, and an
+@@ -495,6 +504,9 @@ final class SegmentCache: @unchecked Sendable {
              // adoption that cannot state one must not leave the old epoch's claim standing.
              videoReaches[index] = videoReach
+             lineages[index] = lineage
 +            // The shift describes THESE generation bytes. Absence erases an earlier epoch's value,
 +            // so analysis fails explicitly instead of applying stale timeline metadata.
 +            audioSourceShifts[index] = audioSourceShiftSeconds
          }
          let doomed = pruneOutsideWindow()
          if !doomed.isEmpty { residentSetChanged = true }
-@@ -508,6 +521,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -522,6 +534,8 @@ final class SegmentCache: @unchecked Sendable {
+         let initSegment: Data
+         /// AE#1109: so a rewind before the adopted span can keep it like the session's own segments.
+         var lineages: [Int: SegmentLineage] = [:]
++        /// Source-audio translation belongs to the same sealed bytes across session parking.
++        var audioSourceShifts: [Int: Double] = [:]
+ 
+         var totalBytes: Int { bytes.values.reduce(0, +) }
+     }
+@@ -543,10 +557,12 @@ final class SegmentCache: @unchecked Sendable {
+         let reaches = videoReaches
+         let folds = foldCounts
+         let kept = lineages
++        let audioShifts = audioSourceShifts
          entries.removeAll(keepingCapacity: false)
          entryBytes.removeAll(keepingCapacity: false)
          videoReaches.removeAll(keepingCapacity: false)
+         lineages.removeAll(keepingCapacity: false)
++        audioSourceShifts.removeAll(keepingCapacity: false)
+         _totalBytes = 0
+         condition.unlock()
+ 
+@@ -562,7 +578,8 @@ final class SegmentCache: @unchecked Sendable {
+         return ParkedSegments(
+             directory: directory, files: moved, bytes: movedBytes,
+             reaches: reaches.filter { moved[$0.key] != nil }, foldCounts: folds, initSegment: initData,
+-            lineages: kept.filter { moved[$0.key] != nil })
++            lineages: kept.filter { moved[$0.key] != nil },
++            audioSourceShifts: audioShifts.filter { moved[$0.key] != nil })
+     }
+ 
+     /// AE#1095: takes over a parked session's segments below `frontier` as if this session had cut
+@@ -589,6 +606,7 @@ final class SegmentCache: @unchecked Sendable {
+             entryBytes[entry.index] = entry.bytes
+             videoReaches[entry.index] = parked.reaches[entry.index]
+             lineages[entry.index] = parked.lineages[entry.index]
++            audioSourceShifts[entry.index] = parked.audioSourceShifts[entry.index]
+             _totalBytes += entry.bytes
+             adoptedBytes += entry.bytes
+             if entry.index > _highestStoredIndex { _highestStoredIndex = entry.index }
+@@ -644,6 +662,7 @@ final class SegmentCache: @unchecked Sendable {
+         entryBytes.removeAll(keepingCapacity: false)
+         videoReaches.removeAll(keepingCapacity: false)
+         lineages.removeAll(keepingCapacity: false)
 +        audioSourceShifts.removeAll(keepingCapacity: false)
          initSegment = nil
          initVersions.removeAll(keepingCapacity: false)
          inProgress.removeAll(keepingCapacity: false)
-@@ -516,6 +530,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -652,6 +671,7 @@ final class SegmentCache: @unchecked Sendable {
          sealedStagingOrder.removeAll(keepingCapacity: false)
          _totalBytes = 0
          _highestStoredIndex = -1
@@ -480,7 +519,15 @@ index 98291808..8c0bf1cf 100644
          _producerParked = false
          _parkedSinceStore = false
          condition.broadcast()
-@@ -742,6 +757,24 @@ final class SegmentCache: @unchecked Sendable {
+@@ -841,6 +861,7 @@ final class SegmentCache: @unchecked Sendable {
+                 _totalBytes -= bytes
+                 videoReaches.removeValue(forKey: index)
+                 lineages.removeValue(forKey: index)
++                audioSourceShifts.removeValue(forKey: index)
+                 doomed.append(url)
+             }
+         }
+@@ -879,6 +900,24 @@ final class SegmentCache: @unchecked Sendable {
          if !doomed.isEmpty { onResidentSetChanged?() }
      }
  
@@ -505,15 +552,15 @@ index 98291808..8c0bf1cf 100644
      /// Must be called with condition held.
      private func clearDiskAdmissionMissIfReachedLocked(_ index: Int) {
          if let missTarget = diskAdmissionMissTarget, index >= missTarget {
-@@ -801,6 +834,7 @@ final class SegmentCache: @unchecked Sendable {
-         entries.removeValue(forKey: index)
+@@ -939,6 +978,7 @@ final class SegmentCache: @unchecked Sendable {
          _totalBytes -= entryBytes.removeValue(forKey: index) ?? 0
          videoReaches.removeValue(forKey: index)
+         lineages.removeValue(forKey: index)
 +        audioSourceShifts.removeValue(forKey: index)
          condition.broadcast()
          condition.unlock()
          EngineLog.emit("[SegmentCache] seg-\(index) vanished from disk; entry dropped (AE#451)",
-@@ -833,6 +867,26 @@ final class SegmentCache: @unchecked Sendable {
+@@ -971,6 +1011,26 @@ final class SegmentCache: @unchecked Sendable {
          return readOrDrop(index: index, url: url)
      }
  
@@ -540,7 +587,7 @@ index 98291808..8c0bf1cf 100644
      // MARK: - Progressive delivery
  
      /// How many adoptions `sealedFromStaging` remembers: enough for every reader still draining.
-@@ -934,12 +988,21 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1072,12 +1132,21 @@ final class SegmentCache: @unchecked Sendable {
      func awaitFetchHighWater(reaching target: Int, timeout: TimeInterval = 1.0) -> Bool {
          condition.lock()
          defer { condition.unlock() }
@@ -564,40 +611,48 @@ index 98291808..8c0bf1cf 100644
      }
  
      /// Evict segments strictly below cutoff, which the live caller bounds at the consumer's own fetch
-@@ -952,6 +1015,7 @@ final class SegmentCache: @unchecked Sendable {
-             _totalBytes -= entryBytes[k] ?? byteSize(of: url)
-             entryBytes.removeValue(forKey: k)
+@@ -1092,6 +1161,7 @@ final class SegmentCache: @unchecked Sendable {
              entries.removeValue(forKey: k)
+             videoReaches.removeValue(forKey: k)
+             lineages.removeValue(forKey: k)
 +            audioSourceShifts.removeValue(forKey: k)
              doomed.append(url)
          }
          _evictionCount += doomed.count
-@@ -1380,6 +1444,7 @@ final class SegmentCache: @unchecked Sendable {
-                     _totalBytes -= bytes
+@@ -1411,6 +1481,7 @@ final class SegmentCache: @unchecked Sendable {
+         _totalBytes -= entryBytes.removeValue(forKey: index) ?? 0
+         videoReaches.removeValue(forKey: index)
+         lineages.removeValue(forKey: index)
++        audioSourceShifts.removeValue(forKey: index)
+         _evictionCount += 1
+         condition.broadcast()
+         condition.unlock()
+@@ -1585,6 +1656,7 @@ final class SegmentCache: @unchecked Sendable {
                      entryBytes.removeValue(forKey: index)
                      videoReaches.removeValue(forKey: index)
+                     lineages.removeValue(forKey: index)
 +                    audioSourceShifts.removeValue(forKey: index)
                      doomed.append(url)
                  }
              }
-@@ -1409,6 +1474,7 @@ final class SegmentCache: @unchecked Sendable {
-                     entryBytes.removeValue(forKey: k)
+@@ -1615,6 +1687,7 @@ final class SegmentCache: @unchecked Sendable {
                      entries.removeValue(forKey: k)
                      videoReaches.removeValue(forKey: k)
+                     lineages.removeValue(forKey: k)
 +                    audioSourceShifts.removeValue(forKey: k)
                      doomed.append(url)
                  }
              }
-@@ -1421,6 +1487,7 @@ final class SegmentCache: @unchecked Sendable {
-                 entryBytes.removeValue(forKey: k)
+@@ -1628,6 +1701,7 @@ final class SegmentCache: @unchecked Sendable {
                  entries.removeValue(forKey: k)
                  videoReaches.removeValue(forKey: k)
+                 lineages.removeValue(forKey: k)
 +                audioSourceShifts.removeValue(forKey: k)
                  doomed.append(url)
              }
          }
 diff --git a/Tests/AetherEngineTests/SegmentCacheTests.swift b/Tests/AetherEngineTests/SegmentCacheTests.swift
-index 74011795..7116037b 100644
+index 74011795..6d5b89b4 100644
 --- a/Tests/AetherEngineTests/SegmentCacheTests.swift
 +++ b/Tests/AetherEngineTests/SegmentCacheTests.swift
 @@ -7,6 +7,22 @@ struct SegmentCacheTests {
@@ -623,7 +678,7 @@ index 74011795..7116037b 100644
      @Test("store then fetch round-trips; count and totalBytes track")
      func storeFetch() {
          let c = SegmentCache(forwardWindow: 5, backwardWindow: 5)
-@@ -59,6 +75,150 @@ struct SegmentCacheTests {
+@@ -59,6 +75,180 @@ struct SegmentCacheTests {
          #expect(c.totalBytes == 40)
      }
  
@@ -717,6 +772,36 @@ index 74011795..7116037b 100644
 +        try adopt(c, index: 1, fill: 0x66, audioSourceShiftSeconds: nil)
 +        let replacement = try #require(c.fetchForAudioAnalysis(index: 1, timeout: 0.1))
 +        #expect(replacement.audioSourceShiftSeconds == nil)
++    }
++
++    @Test("parked segment bytes retain their exact audio source shift when adopted")
++    func parkedAudioSourceShiftFollowsBytes() throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("fingerprint-parking-\(UUID().uuidString)", isDirectory: true)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let original = SegmentCache(forwardWindow: 5, backwardWindow: 5)
++        defer { original.close() }
++        original.setInit(Data("init".utf8))
++        try adopt(original, index: 1, fill: 0x71, audioSourceShiftSeconds: 1.40)
++        try adopt(original, index: 2, fill: 0x72, audioSourceShiftSeconds: nil)
++        let parked = try #require(original.detachForParking(into: directory))
++        original.close()
++
++        let resumed = SegmentCache(forwardWindow: 5, backwardWindow: 5)
++        defer { resumed.close() }
++        #expect(resumed.adoptParked(parked, below: 3).segments == 2)
++        let translated = try #require(resumed.fetchForAudioAnalysis(index: 1, timeout: 0.1))
++        #expect(translated.data.first == 0x71)
++        #expect(translated.audioSourceShiftSeconds == 1.40)
++        let missing = try #require(resumed.fetchForAudioAnalysis(index: 2, timeout: 0.1))
++        #expect(missing.data.first == 0x72)
++        #expect(missing.audioSourceShiftSeconds == nil)
++
++        try adopt(resumed, index: 1, fill: 0x73, audioSourceShiftSeconds: 1.48)
++        #expect(resumed.fetchForAudioAnalysis(index: 1, timeout: 0.1)?.audioSourceShiftSeconds == 1.48)
++        #expect(resumed.dropForRecut(index: 1))
++        #expect(resumed.fetchForAudioAnalysis(index: 1, timeout: 0.001) == nil)
 +    }
 +
 +    @Test("bounded analysis demand extends production without moving consumer target")
