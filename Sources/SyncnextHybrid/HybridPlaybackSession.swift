@@ -450,7 +450,14 @@ public final class HybridPlaybackSession:
                     + "errorType=\(String(describing: type(of: error))) "
                     + "domain=\(nsError.domain) code=\(nsError.code)"
             )
+            // Aether preserves negotiated display criteria after load failure.
+            // This session will not be returned, so end playback before reporting it.
+            startupDiagnostics.stop()
+            engine.stop()
             engine.unbind(view: surface)
+            HybridDiagnosticEmitter.emit(
+                "SYNCNEXT_HYBRID_LOAD session=\(diagnosticsID) event=cleanup.completed"
+            )
             throw HybridPlaybackError.sourceLoadFailed(
                 String(describing: error)
             )

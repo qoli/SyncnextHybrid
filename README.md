@@ -35,6 +35,10 @@ item。`stop()` 清除這份 session 資料。宿主需另觀察 `AVPlayer.curre
 播放、暫停、seek、媒體時鐘與 stop 仍由同一 Aether session 擁有。播放器綁定
 與前景恢復共用這個選取邊界。沒有 engine-owned AVPlayer 的純音訊解碼路徑
 維持明確不支援，不另建播放器或重開來源。
+`engine.load()` 失敗時 session 尚未交付給 App，Hybrid 先取消啟動觀察、呼叫
+`engine.stop()` 釋放已協商的顯示條件與來源資源，再解除 surface 綁定並回報原錯誤。
+僅 `unbind()` 不會重設 Aether 保留的顯示模式；清理返回時記錄同一 session 的
+`SYNCNEXT_HYBRID_LOAD event=cleanup.completed`，不將它當作實測刷新率。
 解碼後的內封／外掛字幕由
 [HybridSubtitleOverlayView](Sources/SyncnextHybrid/HybridSubtitleOverlayView.swift)
 依 source PTS 顯示，兩種 route 共用相同字幕層。Hybrid 在載入前宣告字幕最大偏移
@@ -162,7 +166,12 @@ App 的恢復與書房驗收契約見 `Syncnext/Docs/Reference/app_logging.md`�
 
 ```sh
 swift test
+bash Scripts/test-playback-load-failure.sh
 ```
+
+後者在無 VT／tvOS UI 的 fixture 中執行正式 load／error 邊界，核對來源失敗與取消
+在回報前停止 engine、釋放 24 Hz 條件及啟動觀察，成功載入則保留播放狀態。
+它不取代支援 VT 裝置上的 HDMI 刷新率驗收。
 
 tvOS 播放與 UI 的獨立驗證工具是
 [HybridSmokePlayer](Examples/HybridSmokePlayer/README.md)，具有明確選擇的
