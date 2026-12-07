@@ -8,19 +8,24 @@ public struct HybridExternalSubtitle: Sendable, Equatable {
     public let language: String?
     public let httpHeaders: [String: String]?
     public let formatHint: String?
+    /// Local external-file to movie-time correction, established at selection.
+    /// nil preserves an unverified sidecar's existing clock.
+    public let alignmentOffsetSeconds: Double?
 
     public init(
         url: URL,
         name: String? = nil,
         language: String? = nil,
         httpHeaders: [String: String]? = nil,
-        formatHint: String? = nil
+        formatHint: String? = nil,
+        alignmentOffsetSeconds: Double? = nil
     ) {
         self.url = url
         self.name = name
         self.language = language
         self.httpHeaders = httpHeaders
         self.formatHint = formatHint
+        self.alignmentOffsetSeconds = alignmentOffsetSeconds
     }
 }
 

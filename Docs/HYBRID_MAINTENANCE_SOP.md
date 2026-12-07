@@ -1,6 +1,6 @@
 # SyncnextHybrid 維護 SOP
 
-更新日期：2026-12-05
+更新日期：2026-12-07
 狀態：Active  
 Owner：SyncnextHybrid
 
@@ -133,6 +133,12 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
    - 只提供 `SourceProbe.videoBitrate`／`containerBitrate` 及原有 FFmpeg 取值和測試；
      不新增讀源、封包計數、估算或 transport 行為。零值仍代表未知。
    - 上游正式 release 提供同等欄位與語意後退役此 Patch。
+10. `0015-subtitle-timestamp-alignment.patch`
+    - 依使用者批准的時間戳對齊設計及實作、保存要求，暴露已讀取的內嵌字幕起點，
+      與準備完成之外掛文字字幕的局部時間偏移；比對、推薦與選取政策留在 App／Hybrid。
+    - 時間戳獨立於封包與圖像儲存，至少保留播放位置之前 180 秒；最多取 20 個起點，
+      歷史不足才從已讀取且連通的前方區域補足，不啟動或延長預讀。
+    - 上游提供同等歷史樣本及可重選且只套用一次的外掛偏移 API 後退役此 Patch。
 
 `0010-subtitle-bitmap-storage.patch` 自 7.62.1 起退役。Hybrid 使用上游 RGBA 儲存，
 並在載入前設定 0 秒字幕偏移。見第 8 節及 [#929 真機驗證](https://github.com/superuser404notfound/AetherEngine/issues/929)。
@@ -763,6 +769,30 @@ ISO fixture，覆蓋兩種 HTTP transport、MIME 大小寫／參數、prewarm、
 `GIT_INDEX_FILE` 從官方 pin 依序重播兩次，比對完整 tree 與 owning files，保留
 現有 generated resolution 差異。這不等於執行過整支會 reset／clean 的
 `apply-patches.sh`，也不取代其他尚未執行的整合驗收。
+
+### 外掛字幕時間戳推薦（2026-12-07）
+
+決定：`Approved minimal Patch`。使用者批准以目前播放位置為起點、優先過去
+20 句、至少保留 3 分鐘時間戳的設計，要求開始實作，完成 Simulator 驗收後要求
+`git commit` 保存。正式 Aether／FFmpegBuild pins 與既有 Patch bytes 不變。
+
+- **需求與邊界**：既有公開字幕 cue 只代表當下呈現，無法在封包或圖像被淘汰後
+  提供三分鐘歷史；PGS 起點也由 SDK 私有封包儲存擁有。只在 Hybrid 留存已顯示
+  cue 不能補回尚未選取軌道的歷史；讀文字或 OCR 也無法提供跨語言的時間匹配。
+- **最小侵入**：`0015` 增加數值 `SubtitleTimestampSample` 查詢、獨立歷史與來源
+  時間原點；外掛文字準備可加入有限偏移，主／次字幕直接重選沿用同一偏移一次。
+  PGS 只辨識帶可見物件的 PCS 起點，排除清除與像素事件。不新增 reader、解碼器、
+  選軌或預讀策略。匹配、下載、推薦組、取消與手動選取由 App／Hybrid 擁有。
+- **替代與失敗**：單靠當下 cue 或影片開頭的樣本不能滿足歷史與不同剪接版本需求。
+  無支援軌道、未知幀率、seek 空洞、證據不足或多解均保留明確狀態，不自動選字幕。
+- **維護與退出**：每次上游升級須重驗封包淘汰、PGS 起點、讀取覆蓋、disc 時間原點
+  及外掛主／次重選。上游提供同等數值歷史與可保留的局部偏移後，移除 `0015`，
+  Hybrid 改接官方 API；不得擴張為內容分析、產品匹配或另開讀源的介面。
+- **已執行驗收**：App 字幕匹配回歸、SDK 歷史／封包／外掛字幕測試及 tvOS
+  Simulator 編譯。`SyncNext Data` 原生播放器顯示獨立推薦組、20/20 與 −2.5 秒，
+  手動選取後顯示字幕；樣本查詢前後媒體請求保持 3 次。書房電視尚未驗收。
+  保存前再跑 App 字幕回歸、SDK 聚焦 26 項及 Hybrid 190 項（4 項跳過），均通過；
+  官方 pin 的完整 Patch series 以隔離 index 重播兩次，tree 一致並與目前 SDK 檔案相符。
 
 ### 已授權的有限 VOD 清單 fallback（2026-10-03）
 

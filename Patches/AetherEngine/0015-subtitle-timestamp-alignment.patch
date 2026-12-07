@@ -1,0 +1,545 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 9b60d458..bb5db0b4 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -10,7 +10,10 @@ the public-API contract.
+ 
+ ## [Unreleased]
+ 
+-_Nothing yet._
++- **Hosts can align external subtitles using retained numeric timestamps.**
++  `embeddedSubtitleTimestamps()` reads rolling source-track timing evidence without
++  changing selection, decoding subtitle pictures or opening another media reader.
++  Prepared text sidecars accept a local `timeOffsetSeconds`, preserved on reselection.
+ 
+ ## [7.78.0] - 2026-11-30
+ 
+diff --git a/Sources/AetherEngine/AetherEngine+Subtitles.swift b/Sources/AetherEngine/AetherEngine+Subtitles.swift
+index 0b5f34f5..7b9b5620 100644
+--- a/Sources/AetherEngine/AetherEngine+Subtitles.swift
++++ b/Sources/AetherEngine/AetherEngine+Subtitles.swift
+@@ -1921,7 +1921,7 @@ extension AetherEngine {
+                     preserveASSMarkup: preserveASS,
+                     sourceStreamIndex: sourceStreamIndex, preparationPolicy: preparationPolicy,
+                     keepsBitmapPackets: true, formatHint: formatHint
+-                )
++                ).offset(by: registered?.preparedTimeOffsetSeconds ?? 0)
+             } catch {
+                 EngineLog.emit("[AetherEngine] sidecar decode failed: \(error)", category: .engine)
+                 await MainActor.run {
+@@ -2046,6 +2046,7 @@ extension AetherEngine {
+                     url: url, httpHeaders: effectiveHeaders, preserveASSMarkup: preserveASS,
+                     sourceStreamIndex: sourceStreamIndex, preparationPolicy: preparationPolicy,
+                     keepsBitmapPackets: true, formatHint: formatHint)
++                    .offset(by: selectedExternal?.preparedTimeOffsetSeconds ?? 0)
+             } catch {
+                 EngineLog.emit("[AetherEngine] secondary sidecar decode failed: \(error)", category: .engine)
+                 await MainActor.run {
+diff --git a/Sources/AetherEngine/Subtitles/ExternalSubtitleTrack.swift b/Sources/AetherEngine/Subtitles/ExternalSubtitleTrack.swift
+index 7cd4f997..fc58a7ea 100644
+--- a/Sources/AetherEngine/Subtitles/ExternalSubtitleTrack.swift
++++ b/Sources/AetherEngine/Subtitles/ExternalSubtitleTrack.swift
+@@ -8,6 +8,9 @@ import Foundation
+ /// selectable through the same `selectSubtitleTrack(index:)` as embedded streams.
+ public struct ExternalSubtitleTrack: Sendable, Equatable {
+     var preparationPolicy: ExternalSubtitlePreparationPolicy? = nil
++    /// Set only by prepared text-file admission. Load-declared native renditions
++    /// retain their authored clock; prepared tracks are selected through decode.
++    var preparedTimeOffsetSeconds: Double = 0
+ 
+     public var url: URL
+     public var name: String?
+diff --git a/Sources/AetherEngine/Subtitles/PreparedExternalSubtitle.swift b/Sources/AetherEngine/Subtitles/PreparedExternalSubtitle.swift
+index 736a2ce9..1b780b21 100644
+--- a/Sources/AetherEngine/Subtitles/PreparedExternalSubtitle.swift
++++ b/Sources/AetherEngine/Subtitles/PreparedExternalSubtitle.swift
+@@ -1,5 +1,21 @@
+ import Foundation
+ 
++extension SidecarDecodeResult {
++    func offset(by seconds: Double) throws -> SidecarDecodeResult {
++        guard seconds.isFinite else { throw ExternalSubtitlePreparationError.decodeFailed }
++        guard seconds != 0 else { return self }
++        guard bitmapSource == nil else { throw ExternalSubtitlePreparationError.unsupportedFormat }
++        let shifted = cues.map { cue in
++            SubtitleCue(id: cue.id, startTime: cue.startTime + seconds,
++                        endTime: cue.endTime + seconds, body: cue.body, placement: cue.placement)
++        }
++        guard shifted.allSatisfy({ $0.startTime.isFinite && $0.endTime.isFinite }) else {
++            throw ExternalSubtitlePreparationError.decodeFailed
++        }
++        return SidecarDecodeResult(cues: shifted, assHeader: assHeader)
++    }
++}
++
+ public enum ExternalSubtitlePreparationError: Error, Sendable, Equatable {
+     case unsupportedFormat, empty, resourceLimit, decodeFailed, cancelled, stale
+ }
+@@ -40,7 +56,8 @@ extension AetherEngine {
+     /// Decode only an already downloaded, bounded text sidecar. No track,
+     /// preference, cue, translation or playback state changes during preparation.
+     public func prepareExternalSubtitle(_ track: ExternalSubtitleTrack,
+-                                        policy: ExternalSubtitlePreparationPolicy = .init()) async throws -> PreparedExternalSubtitle {
++                                        policy: ExternalSubtitlePreparationPolicy = .init(),
++                                        timeOffsetSeconds: Double = 0) async throws -> PreparedExternalSubtitle {
+         let generation = loadGeneration
+         let intent = externalSubtitleIntentGeneration
+         guard isPreparableSessionState else { throw ExternalSubtitlePreparationError.stale }
+@@ -52,13 +69,16 @@ extension AetherEngine {
+             try Task.checkCancellation()
+             let decoded = try await SubtitleDecoder.decodeFile(
+                 url: track.url, httpHeaders: [:], preserveASSMarkup: loadedOptions.preserveASSMarkup, preparationPolicy: policy)
++            let adjusted = try decoded.offset(by: timeOffsetSeconds)
+             try Task.checkCancellation()
+             guard generation == loadGeneration, intent == externalSubtitleIntentGeneration,
+                   isPreparableSessionState else {
+                 throw ExternalSubtitlePreparationError.stale
+             }
+             guard !decoded.cues.isEmpty else { throw ExternalSubtitlePreparationError.empty }
+-            return PreparedExternalSubtitle(owner: self, generation: generation, track: track, result: decoded, policy: policy)
++            var admitted = track
++            admitted.preparedTimeOffsetSeconds = timeOffsetSeconds
++            return PreparedExternalSubtitle(owner: self, generation: generation, track: admitted, result: adjusted, policy: policy)
+         } catch let error as ExternalSubtitlePreparationError { throw error }
+         catch is CancellationError { throw ExternalSubtitlePreparationError.cancelled }
+         catch SubtitleDecoderError.unsupportedTextCodec { throw ExternalSubtitlePreparationError.unsupportedFormat }
+@@ -69,7 +89,8 @@ extension AetherEngine {
+     /// Re-selecting an existing host sidecar obeys the same preparation contract.
+     public func prepareExternalSubtitle(id: Int, policy: ExternalSubtitlePreparationPolicy? = nil) async throws -> PreparedExternalSubtitle {
+         guard let track = externalSubtitleRegistry[id] else { throw ExternalSubtitlePreparationError.stale }
+-        let prepared = try await prepareExternalSubtitle(track, policy: policy ?? track.preparationPolicy ?? .init())
++        let prepared = try await prepareExternalSubtitle(track, policy: policy ?? track.preparationPolicy ?? .init(),
++                                                         timeOffsetSeconds: track.preparedTimeOffsetSeconds)
+         guard externalSubtitleRegistry[id] == track else { throw ExternalSubtitlePreparationError.stale }
+         prepared.registeredID = id
+         return prepared
+diff --git a/Sources/AetherEngine/Subtitles/SubtitlePacketStore.swift b/Sources/AetherEngine/Subtitles/SubtitlePacketStore.swift
+index 5a2b01ee..f85be1c1 100644
+--- a/Sources/AetherEngine/Subtitles/SubtitlePacketStore.swift
++++ b/Sources/AetherEngine/Subtitles/SubtitlePacketStore.swift
+@@ -86,6 +86,7 @@ final class SubtitlePacketStore: @unchecked Sendable {
+ 
+     private let lock = NSLock()
+     private var entriesByStream: [Int32: [StoredSubtitlePacket]] = [:]
++    private var timestampHistories: [Int32: SubtitleTimestampHistory] = [:]
+     private var bytesByStream: [Int32: Int] = [:]
+     private var pendingSetByStream: [PendingKey: PendingDisplaySet] = [:]
+     /// Audit SUB-103: same-PTS runs longer than `linearDedupeRun` answer "was this payload already
+@@ -230,6 +231,10 @@ final class SubtitlePacketStore: @unchecked Sendable {
+ 
+     private func appendLocked(streamIndex: Int32, ptsSeconds: Double, durationSeconds: Double,
+                               flags: Int32, payload: Data, webvttSettings: String? = nil) {
++        if var history = timestampHistories.removeValue(forKey: streamIndex) {
++            history.record(ptsSeconds, payload: payload)
++            timestampHistories[streamIndex] = history
++        }
+         let before = bytesByStream[streamIndex] ?? 0
+         // Audit SUB-103: taken out of the dictionary before it is mutated. Left in, the dictionary
+         // holds the second reference and the insert below copied every retained packet per append,
+@@ -530,6 +535,28 @@ final class SubtitlePacketStore: @unchecked Sendable {
+     }
+ 
+ 
++    /// First observation indexes retained packets; later observations use only
++    /// numeric metadata, including points whose packet bytes have been evicted.
++    func timestampSample(streamIndex: Int32, codec: String, at anchor: Double)
++        -> (starts: [Double], read: SubtitleHarvestCoverage.Span)? {
++        guard let kind = SubtitleTimestampHistory.Kind(codec: codec), anchor.isFinite else { return nil }
++        lock.lock(); defer { lock.unlock() }
++        guard let read = SubtitleTimestampHistory.readSpan(at: anchor, spans: coverage.sortedSpans()) else { return nil }
++        let previous = timestampHistories.removeValue(forKey: streamIndex)
++        let needsIndex = previous == nil || anchor < (previous?.lastAnchor ?? anchor)
++        var history = previous ?? SubtitleTimestampHistory(kind: kind)
++        history.retain(at: anchor)
++        if needsIndex, let entries = entriesByStream[streamIndex] {
++            let first = Self.lowerBound(entries, anchor - SubtitleTimestampHistory.retentionSeconds)
++            for entry in entries[first...] {
++                history.record(entry.ptsSeconds, payload: entry.payload)
++            }
++        }
++        let starts = history.sample(at: anchor, in: read)
++        timestampHistories[streamIndex] = history
++        return (starts, read)
++    }
++
+     func entries(streamIndex: Int32, from: Double, through: Double) -> [StoredSubtitlePacket] {
+         lock.lock(); defer { lock.unlock() }
+         guard let entries = entriesByStream[streamIndex] else { return [] }
+@@ -601,6 +628,7 @@ final class SubtitlePacketStore: @unchecked Sendable {
+         let appendCount = other.appendCounter
+         let harvested = other.coverage
+         let seeded = other.seededBytesByStream
++        let timestamps = other.timestampHistories
+         other.lock.unlock()
+         lock.lock(); defer { lock.unlock() }
+         entriesByStream = entries
+@@ -612,12 +640,14 @@ final class SubtitlePacketStore: @unchecked Sendable {
+         appendCounter = appendCount
+         coverage = harvested
+         seededBytesByStream = seeded
++        timestampHistories = timestamps
+         totalBytes = bytes.values.reduce(0, +)
+     }
+ 
+     func clear() {
+         lock.lock(); defer { lock.unlock() }
+         entriesByStream.removeAll()
++        timestampHistories.removeAll()
+         bytesByStream.removeAll()
+         pendingSetByStream.removeAll()
+         payloadHashesByRun.removeAll()
+diff --git a/Sources/AetherEngine/Subtitles/SubtitleTimestampSample.swift b/Sources/AetherEngine/Subtitles/SubtitleTimestampSample.swift
+new file mode 100644
+index 00000000..36069f9b
+--- /dev/null
++++ b/Sources/AetherEngine/Subtitles/SubtitleTimestampSample.swift
+@@ -0,0 +1,145 @@
++import Foundation
++
++/// Timing evidence from bytes already read by this playback session. No text,
++/// bitmap, decoder or additional source request is involved.
++public struct SubtitleTimestampSample: Equatable, Sendable {
++    public let trackID: Int
++    public let anchorSeconds: Double
++    public let startSeconds: [Double]
++    public let readFromSeconds: Double
++    public let readThroughSeconds: Double
++    public let sourceOriginSeconds: Double
++    public let frameDurationSeconds: Double?
++
++    public init(trackID: Int, anchorSeconds: Double, startSeconds: [Double],
++                readFromSeconds: Double, readThroughSeconds: Double,
++                sourceOriginSeconds: Double, frameDurationSeconds: Double?) {
++        self.trackID = trackID
++        self.anchorSeconds = anchorSeconds
++        self.startSeconds = startSeconds
++        self.readFromSeconds = readFromSeconds
++        self.readThroughSeconds = readThroughSeconds
++        self.sourceOriginSeconds = sourceOriginSeconds
++        self.frameDurationSeconds = frameDurationSeconds
++    }
++}
++
++/// Metadata survives packet/image eviction. Pruning follows the rendered anchor,
++/// never the reader's forward frontier, so prefetch cannot consume the history.
++struct SubtitleTimestampHistory {
++    static let retentionSeconds: Double = 180
++    static let sampleCount = 20
++
++    enum Kind {
++        case text, pgs, movText
++
++        init?(codec: String) {
++            switch codec {
++            case "subrip", "srt", "ass", "ssa", "webvtt": self = .text
++            case "mov_text": self = .movText
++            case "pgssub", "hdmv_pgs_subtitle": self = .pgs
++            default: return nil
++            }
++        }
++
++        func containsStart(_ payload: Data) -> Bool {
++            switch self {
++            case .text: return !payload.isEmpty
++            case .movText:
++                return payload.count >= 2 && (payload[payload.startIndex] != 0 || payload[payload.startIndex + 1] != 0)
++            case .pgs:
++                // Skip PDS/ODS pixel data by declared length; only a PCS with
++                // visible objects starts a subtitle. A clear is not a sample.
++                return payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
++                    let bytes = raw.bindMemory(to: UInt8.self)
++                    var i = bytes.count > 10 && bytes[0] == 0x50 && bytes[1] == 0x47 ? 10 : 0
++                    while i + 3 <= bytes.count {
++                        let length = Int(bytes[i + 1]) << 8 | Int(bytes[i + 2])
++                        guard length <= bytes.count - i - 3 else { return false }
++                        if bytes[i] == 0x16, length >= 11, bytes[i + 13] > 0 { return true }
++                        i += 3 + length
++                    }
++                    return false
++                }
++            }
++        }
++    }
++
++    var kind: Kind
++    private(set) var starts: [Double] = []
++    private(set) var lastAnchor: Double?
++
++    mutating func record(_ seconds: Double, payload: Data) {
++        guard seconds.isFinite, kind.containsStart(payload) else { return }
++        if let lastAnchor, seconds < lastAnchor - Self.retentionSeconds { return }
++        let index = lowerBound(seconds)
++        if index == starts.count || starts[index] != seconds { starts.insert(seconds, at: index) }
++    }
++
++    mutating func sample(at anchor: Double, in read: SubtitleHarvestCoverage.Span) -> [Double] {
++        retain(at: anchor)
++        let available = starts.filter { $0 >= read.from && $0 <= read.through }
++        let past = available.filter { $0 <= anchor }.suffix(Self.sampleCount)
++        let future = available.lazy.filter { $0 > anchor }.prefix(Self.sampleCount - past.count)
++        return Array(past) + future
++    }
++
++    mutating func retain(at anchor: Double) {
++        let cutoff = anchor - Self.retentionSeconds
++        starts.removeFirst(lowerBound(cutoff))
++        lastAnchor = anchor
++    }
++
++    private func lowerBound(_ time: Double) -> Int {
++        var low = 0, high = starts.count
++        while low < high {
++            let mid = (low + high) / 2
++            if starts[mid] < time { low = mid + 1 } else { high = mid }
++        }
++        return low
++    }
++
++    /// Only a connected, actually read region containing the anchor may supply
++    /// samples. A seek gap must never be interpreted as subtitle silence.
++    static func readSpan(at anchor: Double, spans: [SubtitleHarvestCoverage.Span]) -> SubtitleHarvestCoverage.Span? {
++        var merged: SubtitleHarvestCoverage.Span?
++        for span in spans.sorted(by: { $0.from < $1.from }) {
++            if let previous = merged, span.from <= previous.through + SubtitleHarvestCoverage.seamSeconds {
++                merged?.through = max(previous.through, span.through)
++            } else {
++                if let merged, merged.from <= anchor, anchor <= merged.through { return merged }
++                merged = span
++            }
++        }
++        return merged.flatMap { $0.from <= anchor && anchor <= $0.through ? $0 : nil }
++    }
++}
++
++extension AetherEngine {
++    /// Origin used by source-PTS subtitle cues. Disc subtitles commonly start at
++    /// 600 while external files use a zero-based movie timeline.
++    public var subtitleTimestampOrigin: Double { sourcePresentationOrigin }
++
++    /// Reads at most twenty starts per supported embedded track, history first.
++    /// The store retains at least three minutes independently of bitmap storage.
++    /// Call as playback advances; this never starts or extends a side reader.
++    public func embeddedSubtitleTimestamps() -> [SubtitleTimestampSample] {
++        guard !isLive, !isSeeking, sourceTimeFollowsPicture,
++              sourceTime.isFinite, let store = activeSubtitlePacketStore else { return [] }
++        let anchor = sourceTime
++        // Rendering proves that the pump read from its announced anchor through
++        // this frame. The same invariant is used by the overlay drainer.
++        store.noteHarvestReach(.pump, through: anchor)
++        let origin = subtitleTimestampOrigin
++        let frameDuration = sourceVideoFrameRate.flatMap { $0 > 0 && $0.isFinite ? 1 / $0 : nil }
++        return subtitleTracks.compactMap { track in
++            guard !track.isExternal, !track.isForced, !track.isCommentary,
++                  let id = Int32(exactly: track.id),
++                  let raw = store.timestampSample(streamIndex: id, codec: track.codec, at: anchor) else { return nil }
++            return SubtitleTimestampSample(trackID: track.id, anchorSeconds: anchor - origin,
++                startSeconds: raw.starts.map { $0 - origin },
++                readFromSeconds: raw.read.from - origin, readThroughSeconds: raw.read.through - origin,
++                sourceOriginSeconds: origin, frameDurationSeconds: frameDuration)
++        }
++    }
++}
+diff --git a/Tests/AetherEngineTests/PreparedExternalSubtitleTests.swift b/Tests/AetherEngineTests/PreparedExternalSubtitleTests.swift
+index 487f269e..53897470 100644
+--- a/Tests/AetherEngineTests/PreparedExternalSubtitleTests.swift
++++ b/Tests/AetherEngineTests/PreparedExternalSubtitleTests.swift
+@@ -40,6 +40,23 @@ struct PreparedExternalSubtitleTests {
+         #expect(throws: ExternalSubtitlePreparationError.self) { try engine.commitExternalSubtitle(prepared) }
+     }
+ 
++    @Test func aPreparedLocalOffsetSurvivesReselectionWithoutBeingAppliedTwice() async throws {
++        let engine = try player()
++        let url = try file(text)
++        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
++        let offset = 600.0 + 35.313544
++        let prepared = try await engine.prepareExternalSubtitle(ExternalSubtitleTrack(url: url), timeOffsetSeconds: offset)
++        #expect(engine.subtitleCues.first?.text == "Old")
++        let track = try engine.commitExternalSubtitle(prepared)
++        #expect(abs((engine.subtitleCues.first?.startTime ?? 0) - (121 + offset)) < 0.000001)
++        let again = try await engine.prepareExternalSubtitle(id: track.id)
++        _ = try engine.commitExternalSubtitle(again)
++        #expect(abs((engine.subtitleCues.first?.startTime ?? 0) - (121 + offset)) < 0.000001)
++        engine.selectSubtitleTrack(index: track.id)
++        await engine.sidecarTask?.value
++        #expect(abs((engine.subtitleCues.first?.startTime ?? 0) - (121 + offset)) < 0.000001)
++    }
++
+     @Test func aSeekInFlightIsStillTheSameSession() async throws {
+         let engine = try player()
+         let url = try file(text)
+diff --git a/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift b/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift
+index 42724a1c..8b253ba0 100644
+--- a/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift
++++ b/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift
+@@ -44,6 +44,7 @@ final class PublicAPIDocumentationTests: XCTestCase {
+         "IO/IOReader.swift",
+         "IO/HLSIngest/HLSIngestError.swift",
+         "Subtitles/ExternalSubtitleTrack.swift",
++        "Subtitles/SubtitleTimestampSample.swift",
+         "Subtitles/NativeSubtitleCueStore.swift",
+         "Disc/DiscMetadata.swift",
+         "Native/NativeLegibleDeselectPin.swift",
+diff --git a/Tests/AetherEngineTests/SubtitleTimestampHistoryTests.swift b/Tests/AetherEngineTests/SubtitleTimestampHistoryTests.swift
+new file mode 100644
+index 00000000..7aa4955e
+--- /dev/null
++++ b/Tests/AetherEngineTests/SubtitleTimestampHistoryTests.swift
+@@ -0,0 +1,102 @@
++import Foundation
++import Testing
++@testable import AetherEngine
++
++@Suite(.timeLimit(.minutes(3)))
++struct SubtitleTimestampHistoryTests {
++    private func harvest(_ store: SubtitlePacketStore, at time: Double, payload: Data = Data("cue".utf8),
++                         stream: Int32 = 2, assemble: Bool = false) {
++        store.harvestChunk(streamIndex: stream, ptsSeconds: time, durationSeconds: 1, flags: 0,
++                           payload: payload, assembleSplitDisplaySets: assemble)
++    }
++
++    @Test("three minutes of timestamps survive packet eviction and far-ahead reads")
++    func historyOutlivesPackets() {
++        let store = SubtitlePacketStore(perStreamByteCap: 32, aggregateByteCap: 32)
++        store.noteHarvestAnchor(.pump, at: 0)
++        _ = store.timestampSample(streamIndex: 2, codec: "subrip", at: 0)
++        for time in stride(from: 0.0, through: 600, by: 2) { harvest(store, at: time) }
++        let sample = store.timestampSample(streamIndex: 2, codec: "subrip", at: 300)
++        #expect(sample?.starts == Array(stride(from: 262.0, through: 300, by: 2)))
++        #expect(store.entries(streamIndex: 2, from: 120, through: 300).isEmpty)
++        // Reading to 600 must not evict the timestamp exactly 180 s behind the
++        // actual anchor at 300. A backward observation reuses that metadata.
++        let old = store.timestampSample(streamIndex: 2, codec: "subrip", at: 120)
++        #expect(old?.starts.first == 120)
++        #expect(old?.starts.count == 20)
++    }
++
++    @Test("the read frontier limits count, and future points only fill missing history")
++    func historyFirstAndReaderBound() {
++        let store = SubtitlePacketStore()
++        store.noteHarvestAnchor(.pump, at: 90)
++        _ = store.timestampSample(streamIndex: 2, codec: "subrip", at: 90)
++        for time in [91.0, 94, 98, 101, 104] { harvest(store, at: time) }
++        let sample = store.timestampSample(streamIndex: 2, codec: "subrip", at: 100)
++        #expect(sample?.starts == [91, 94, 98, 101, 104])
++        #expect(sample?.read.through == 104)
++        #expect(store.timestampSample(streamIndex: 2, codec: "subrip", at: 110) == nil)
++        for time in 105...140 { harvest(store, at: Double(time)) }
++        #expect(store.timestampSample(streamIndex: 2, codec: "subrip", at: 130)?.starts == Array(111...130).map(Double.init))
++    }
++
++    @Test("a seek hole is not old subtitle history")
++    func coverageAndLifecycle() {
++        let store = SubtitlePacketStore()
++        store.noteHarvestAnchor(.pump, at: 0)
++        for time in [10.0, 20, 30] { harvest(store, at: time) }
++        _ = store.timestampSample(streamIndex: 2, codec: "subrip", at: 20)
++        store.noteHarvestAnchor(.pump, at: 300)
++        for time in [301.0, 304, 309] { harvest(store, at: time) }
++        #expect(store.timestampSample(streamIndex: 2, codec: "subrip", at: 200) == nil)
++        #expect(store.timestampSample(streamIndex: 2, codec: "subrip", at: 305)?.starts == [301, 304, 309])
++        let adopted = SubtitlePacketStore()
++        adopted.adoptContents(of: store)
++        #expect(adopted.timestampSample(streamIndex: 2, codec: "subrip", at: 305)?.starts == [301, 304, 309])
++        adopted.clear()
++        #expect(adopted.timestampSample(streamIndex: 2, codec: "subrip", at: 305) == nil)
++    }
++
++    private func pcs(objects: UInt8) -> Data {
++        var bytes: [UInt8] = [0x16, 0, 11] + [UInt8](repeating: 0, count: 11)
++        bytes[13] = objects
++        return Data(bytes)
++    }
++
++    @Test("PGS display-set starts are counted once; clears and pixel objects are not starts")
++    func pgsMetadataOnly() {
++        let store = SubtitlePacketStore()
++        store.noteHarvestAnchor(.pump, at: 0)
++        _ = store.timestampSample(streamIndex: 6, codec: "pgssub", at: 0)
++        for _ in 0..<2 {
++            harvest(store, at: 1, payload: pcs(objects: 2), stream: 6, assemble: true)
++            store.harvestChunk(streamIndex: 6, ptsSeconds: nil, durationSeconds: 0, flags: 0,
++                               payload: Data([0x80, 0, 0]), assembleSplitDisplaySets: true)
++        }
++        harvest(store, at: 2, payload: pcs(objects: 0) + Data([0x80, 0, 0]), stream: 6, assemble: true)
++        harvest(store, at: 3, payload: Data([0x15, 0, 1, 0xAA]), stream: 6)
++        #expect(store.timestampSample(streamIndex: 6, codec: "pgssub", at: 2)?.starts == [1])
++        #expect(store.timestampSample(streamIndex: 6, codec: "dvd_subtitle", at: 2) == nil)
++    }
++
++    @Test("source PTS is normalized using the disc origin without selection or extra readers")
++    @MainActor func publicSourceSample() throws {
++        let engine = try AetherEngine()
++        let store = SubtitlePacketStore()
++        store.noteHarvestAnchor(.pump, at: 600)
++        for time in [601.0, 604, 609] { harvest(store, at: time) }
++        engine.softwareSubtitlePacketStore = store
++        engine.sourcePresentationOrigin = 600
++        engine.sourceVideoFrameRate = 24
++        engine.clock.sourceTime = 605
++        engine.subtitleTracks = [TrackInfo(id: 2, name: "Source", codec: "subrip", language: "eng", isDefault: false)]
++        let sample = engine.embeddedSubtitleTimestamps().first
++        #expect(sample?.anchorSeconds == 5)
++        #expect(sample?.startSeconds == [1, 4, 9])
++        #expect(sample?.sourceOriginSeconds == 600)
++        #expect(sample?.frameDurationSeconds == 1.0/24.0)
++        #expect(engine.activeSubtitleTrackIndex == nil)
++        #expect(engine.subtitleForwardPrefetchTask == nil)
++        #expect(engine.subtitleCues.isEmpty)
++    }
++}
+diff --git a/docs/api.md b/docs/api.md
+index 0d269046..08772f81 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1501,6 +1501,39 @@ What each setting reads over HTTP, measured: [measurements.md › Subtitle offse
+ - `observeChanges(_:)` calls its handler on an arbitrary thread, and not again once the `Observation` is released.
+ - Bitmap cues are never restyled.
+ 
++### Embedded subtitle timestamp samples
++
++`embeddedSubtitleTimestamps()` returns `[SubtitleTimestampSample]` for supported
++embedded text (SubRip, ASS/SSA, WebVTT, mov_text) and PGS tracks in a VOD session.
++It uses only already harvested source bytes; it never selects a track, opens a
++decoder, performs OCR, or starts/extends subtitle prefetch. Forced and commentary
++tracks are excluded. Native remote HLS without harvested subtitle packets and
++unsupported bitmap formats supply no sample. A seek in progress supplies no sample.
++
++Each `SubtitleTimestampSample` has `trackID`, `anchorSeconds`, sorted unique
++`startSeconds`, `readFromSeconds`, `readThroughSeconds`, `sourceOriginSeconds`
++and optional `frameDurationSeconds`. The public initializer takes these same
++fields. Times in the sample are on the movie/display axis; `sourceOriginSeconds`
++is also readable as `subtitleTimestampOrigin`. Add it to a movie-time correction
++before preparing a file for source-clock presentation on a disc title.
++
++Observe as playback advances. Numeric history is retained independently of packet
++and decoded-image storage and pruned against the rendered playhead, not the
++prefetch frontier. Sampling prefers prior starts, including a currently visible
++cue, and only fills a shortfall from the connected, actually read region ahead.
++It can return fewer points, or an empty list. A jump into an unread region does
++not make the gap into subtitle silence. A host must invalidate previous matching
++work on seek, source-generation change or reference-track change; a successful
++opening match is not evidence for the rest of the movie.
++
++`prepareExternalSubtitle(_:policy:timeOffsetSeconds:)` adds the finite offset
++to both endpoints of decoded local text cues before admission. It changes no
++active selection during preparation. The offset is retained with the admitted
++track, so `prepareExternalSubtitle(id:policy:)` and direct reselection decode the
++original file and apply it once. The default preserves the authored clock. The
++offset does not modify the file, cue content, placement or style, and is not a
++global subtitle-delay setting.
++
+ ### Secondary subtitles
+ 
+ An independent second track, for bilingual viewing or language learning.
+diff --git a/docs/source-map.md b/docs/source-map.md
+index 3f372e7d..26faa97a 100644
+--- a/docs/source-map.md
++++ b/docs/source-map.md
+@@ -12,6 +12,7 @@ Which file owns what, folder by folder. Paths are relative to `Sources/AetherEng
+ | `AetherEngine+Loading.swift` | Per-backend loaders (remote HLS, native, software, audio, audio-native) and reload. |
+ | `AetherEngine+OptionalComponents.swift` | `AetherEngine.OptionalComponent`: which trait-gated components (TrueHD object audio, DTS:X object audio, dual-layer DV, DV still reshaping, DV FEL curves) this build carries. |
+ | `AetherEngine+Subtitles.swift` | Embedded and external subtitle pipeline (#88, #112). See note. |
++| `Subtitles/SubtitleTimestampSample.swift` | Numeric subtitle-start history, connected read coverage, history-first sampling and the public `embeddedSubtitleTimestamps()` query. |
+ | `AetherEngine+ClosedCaptions.swift` | In-band CEA-608 closed captions and A53/SEI extraction: `ClosedCaptionTap` (read-only producer observer) plus cue mirroring (#77, #131). |
+ | `AetherEngine+Live.swift` | Live window publishing, edge snap, resume clamp, scrub thumbnails. |
+ | `AetherEngine+Diagnostics.swift` | Memory probe and live-telemetry bridge. |

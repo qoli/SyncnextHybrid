@@ -245,6 +245,8 @@ public final class HybridPlaybackSession:
         let onlineTitle: String
         let offTitle: String
         let onlineItems: (URL?) -> [UIMenuElement]
+        let recommendedTitle: String?
+        let recommendedItems: ((URL?) -> [UIMenuElement])?
     }
     private var subtitleMenuConfiguration: SubtitleMenuConfiguration?
     private var downloadedSubtitleTracks: [Int: HybridExternalSubtitle] = [:]
@@ -1478,12 +1480,18 @@ public final class HybridPlaybackSession:
         engine.activeSubtitleTrackIndex.flatMap { downloadedSubtitleTracks[$0] }
     }
 
+    /// Immutable numeric evidence from the current source. Querying it neither
+    /// reads media nor changes the selected subtitle or prefetch policy.
+    public var embeddedSubtitleTimestamps: [SubtitleTimestampSample] {
+        engine.embeddedSubtitleTimestamps()
+    }
+
     /// The host retains the local file for the life of the session. Preparation
     /// leaves the active subtitle intact until the decoded sidecar can be selected.
     public func selectDownloadedSubtitle(_ subtitle: HybridExternalSubtitle) async throws {
         guard !stopped else { throw HybridPlaybackError.sessionStopped }
         let prepared: PreparedExternalSubtitle
-        if let id = downloadedSubtitleTracks.first(where: { $0.value.url == subtitle.url })?.key,
+        if let id = downloadedSubtitleTracks.first(where: { $0.value == subtitle })?.key,
            engine.subtitleTracks.contains(where: { $0.id == id }) {
             prepared = try await engine.prepareExternalSubtitle(id: id)
         } else {
@@ -1491,7 +1499,8 @@ public final class HybridPlaybackSession:
                 url: subtitle.url, name: subtitle.name, language: subtitle.language,
                 httpHeaders: [:], formatHint: subtitle.formatHint
             )
-            prepared = try await engine.prepareExternalSubtitle(track)
+            let offset = subtitle.alignmentOffsetSeconds.map { $0 + engine.subtitleTimestampOrigin } ?? 0
+            prepared = try await engine.prepareExternalSubtitle(track, timeOffsetSeconds: offset)
         }
         // Remote HLS captions are rendered by AVPlayer rather than the Hybrid overlay.
         // Resolve the group before committing so that both selections can change together.
@@ -1509,10 +1518,13 @@ public final class HybridPlaybackSession:
 
     public func configureSubtitleMenu(
         embeddedTitle: String, onlineTitle: String, offTitle: String,
+        recommendedTitle: String? = nil,
+        recommendedItems: ((URL?) -> [UIMenuElement])? = nil,
         onlineItems: @escaping (URL?) -> [UIMenuElement]
     ) {
         subtitleMenuConfiguration = SubtitleMenuConfiguration(
-            embeddedTitle: embeddedTitle, onlineTitle: onlineTitle, offTitle: offTitle, onlineItems: onlineItems
+            embeddedTitle: embeddedTitle, onlineTitle: onlineTitle, offTitle: offTitle, onlineItems: onlineItems,
+            recommendedTitle: recommendedTitle, recommendedItems: recommendedItems
         )
         refreshTrackMenus()
     }
@@ -2616,10 +2628,17 @@ public final class HybridPlaybackSession:
                     options: groupOptions,
                     children: sourceSidecars + configuration.onlineItems(selectedDownloadedSubtitle?.url)
                 )
-                children = [
+                var groups: [UIMenuElement] = []
+                if let title = configuration.recommendedTitle, let items = configuration.recommendedItems {
+                    groups.append(UIMenu(title: title,
+                        identifier: UIMenu.Identifier("com.qoli.SyncnextHybrid.recommended-subtitles"),
+                        options: groupOptions, children: items(selectedDownloadedSubtitle?.url)))
+                }
+                groups += [
                     UIMenu(title: configuration.embeddedTitle, options: groupOptions, children: [off] + embedded),
                     online,
                 ]
+                children = groups
                 options = []
             } else {
                 children = [off] + subtitleTracks.map { subtitleTrackAction(id: $0.id, title: $0.name) }

@@ -51,6 +51,10 @@ App 的插幀從 `nativeVideoPlayer` 讀取實際畫面的 AVPlayer；在代理�
 `unmountNativeVideoOverlay()` 與 session detach 會移除鏡像。
 字幕字形與描邊可用 [SubtitleStyleProbe](Examples/SubtitleStyleProbe/README.md)
 直接比較固定 cue，不需經過訂閱、片源與播放流程。
+外掛字幕推薦由 App 比對目前播放位置附近最多 20 個內嵌字幕起點，Hybrid 只轉送
+已讀取的數值樣本、呈現獨立推薦組及套用手動選擇時的偏移。`0015` Patch 在
+Aether 保留至少 180 秒的時間戳歷史，不為湊足樣本延長預讀，也不讀文字或做 OCR。
+偏移隨準備完成的外掛字幕保存，重新選取只套用一次；不支援或證據不足時保留原狀態。
 時間軸權責與手工驗收見 [AVKit proxy 模型](Docs/AVKIT_UI_PROXY_TIMELINE_MODEL.md)。
 
 `HybridPlaybackSession.playbackClockDiagnosticFields()` 只讀取既有快照、engine／
