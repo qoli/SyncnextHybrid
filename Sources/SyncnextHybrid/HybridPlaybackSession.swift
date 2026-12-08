@@ -1073,6 +1073,59 @@ public final class HybridPlaybackSession:
         )
     }
 
+    public var selectedAudioChannels: (count: Int, layout: String?, objectAudio: Bool)? {
+        guard let id = engine.activeAudioTrackIndex, let track = engine.audioTracks.first(where: { $0.id == id }),
+              track.channels > 0 else { return nil }
+        return (track.channels, track.channelLayout, track.isAtmos || track.isDTSX)
+    }
+
+    public var supportsIndependentStereoAudio: Bool {
+        guard !engine.isLive, !sourceAdmission.isLiveHLS else { return false }
+        // A second ranged cursor can invalidate playback on single-transfer cloud proxies.
+        return request.url.isFileURL || !HybridFingerprintAudioProviderResolver.requiresPlaybackCache(admission: sourceAdmission)
+    }
+
+    /// Selected stereo on the source timeline. This reader never seeks or installs a tap on the player.
+    public func stereoEnhancementAudio(in range: Range<Double>, trackID: Int, revision: UInt64) async throws -> HybridFingerprintAudioBatch {
+        guard !stopped, supportsIndependentStereoAudio, revision == snapshot.audioSelectionRevision,
+              let track = engine.audioTracks.first(where: { $0.id == trackID && $0.channels == 2 }),
+              engine.activeAudioTrackIndex == trackID else { throw HybridFingerprintAudioError.audioTrackUnavailable }
+        let generation = audioTapSourceGeneration
+        let source: HybridIndependentFingerprintAudioSource
+        if sourceAdmission.isConfirmedHLS {
+            source = .remoteHLS(.init(url: request.url, httpHeaders: request.httpHeaders, selection: try await nativeHLSAudioSelection()))
+        } else {
+            source = .demuxer(url: request.url, httpHeaders: request.httpHeaders, selectedTrack: track)
+        }
+        let result = try await HybridFingerprintWork.run {
+            try await HybridIndependentFingerprintAudio.decode(source: source, range: range, stereo: true)
+        }
+        guard !stopped, generation == audioTapSourceGeneration, revision == snapshot.audioSelectionRevision,
+              engine.activeAudioTrackIndex == trackID else { throw HybridFingerprintAudioError.sessionChanged }
+        return result
+    }
+
+    /// Independent decoder PTS relative to the container origin, at the current presentation clock.
+    public var stereoEnhancementTime: Double {
+        if let native = nativeVideoPlayer {
+            let itemTime = native.currentTime().seconds
+            if let pts = engine.presentationAxisMap.sourceSeconds(forItemSeconds: itemTime) {
+                return pts - engine.subtitleTimestampOrigin
+            }
+            return itemTime
+        }
+        if let timebase = engine.softwarePresentationTimebase {
+            return CMTimebaseGetTime(timebase).seconds - engine.subtitleTimestampOrigin
+        }
+        return .nan
+    }
+
+    /// Volume of the actual audio transport, including software playback behind the silent AVKit proxy.
+    public var sourceAudioVolume: Float {
+        get { engine.volume }
+        set { engine.volume = newValue }
+    }
+
     public func fingerprintAudio(
         request fingerprintRequest: HybridFingerprintAudioRequest,
         audioSelection: HybridRemoteHLSAudioSelection? = nil,

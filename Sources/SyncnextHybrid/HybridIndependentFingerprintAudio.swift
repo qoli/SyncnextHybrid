@@ -26,6 +26,7 @@ enum HybridIndependentFingerprintAudio {
         source: HybridIndependentFingerprintAudioSource,
         range: Range<Double>,
         hlsSession: URLSession? = nil,
+        stereo: Bool = false,
         deadlineSeconds: Double = HybridFingerprintAudioRequest
             .defaultDeadlineSeconds,
         onProgress: HybridFingerprintAudioProgressHandler? = nil
@@ -36,7 +37,7 @@ enum HybridIndependentFingerprintAudio {
             do {
                 try Task.checkCancellation()
                 let batch = try await decode(
-                    source: source, range: range, hlsSession: hlsSession,
+                    source: source, range: range, hlsSession: hlsSession, stereo: stereo,
                     deadlineSeconds: deadlineSeconds, onProgress: onProgress, input: input
                 )
                 try Task.checkCancellation()
@@ -54,6 +55,7 @@ enum HybridIndependentFingerprintAudio {
         source: HybridIndependentFingerprintAudioSource,
         range: Range<Double>,
         hlsSession: URLSession?,
+        stereo: Bool,
         deadlineSeconds: Double,
         onProgress: HybridFingerprintAudioProgressHandler?,
         input: HybridAudioSourceCancellation
@@ -164,7 +166,8 @@ enum HybridIndependentFingerprintAudio {
         }
         demuxer.discardAllStreamsExcept([Int32(selected.id)])
 
-        let decoder = HybridFFmpegAudioDecoder()
+        let decoder = HybridFFmpegAudioDecoder(stereo: stereo)
+        let outputRate = stereo ? 44100.0 : HybridAudioAnalysisFormat.sampleRate
         defer { decoder.close() }
         do {
             try decoder.open(
@@ -184,7 +187,7 @@ enum HybridIndependentFingerprintAudio {
             requestedStartPosition: Int64(
                 (
                     range.lowerBound
-                        * HybridAudioAnalysisFormat.sampleRate
+                        * outputRate
                 ).rounded()
             )
         )
@@ -225,13 +228,13 @@ enum HybridIndependentFingerprintAudio {
                             buffer: buffer,
                             sourceTime:
                                 Double(sourcePosition)
-                                / HybridAudioAnalysisFormat.sampleRate,
+                                / outputRate,
                             discontinuity: discontinuity
                         )
                     )
                     guard let onProgress else { continue }
                     let sourceTime = Double(sourcePosition)
-                        / HybridAudioAnalysisFormat.sampleRate
+                        / outputRate
                     let bufferEnd = sourceTime
                         + Double(buffer.frameLength)
                         / buffer.format.sampleRate
@@ -353,7 +356,7 @@ enum HybridIndependentFingerprintAudio {
         guard frameCount > 0 else {
             return .skip
         }
-        let sampleRate = HybridAudioAnalysisFormat.sampleRate
+        let sampleRate = chunk.buffer.format.sampleRate
         let chunkStart =
             chunk.ptsSeconds - timelineOrigin + timelineOffset
         let chunkEnd = chunkStart + Double(frameCount) / sampleRate
@@ -373,7 +376,7 @@ enum HybridIndependentFingerprintAudio {
         )
         guard endFrame > startFrame,
               let pcm = AVAudioPCMBuffer(
-                pcmFormat: HybridAudioAnalysisFormat.pcm,
+                pcmFormat: chunk.buffer.format,
                 frameCapacity: AVAudioFrameCount(endFrame - startFrame)
               ),
               let input = chunk.buffer.floatChannelData?[0],
@@ -382,8 +385,8 @@ enum HybridIndependentFingerprintAudio {
         }
         pcm.frameLength = AVAudioFrameCount(endFrame - startFrame)
         output.update(
-            from: input.advanced(by: startFrame),
-            count: endFrame - startFrame
+            from: input.advanced(by: startFrame * Int(pcm.format.channelCount)),
+            count: (endFrame - startFrame) * Int(pcm.format.channelCount)
         )
         let sourcePosition =
             Int64((chunkStart * sampleRate).rounded()) + Int64(startFrame)

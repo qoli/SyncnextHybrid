@@ -46,6 +46,14 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
     )
     #endif
 
+    private let format: AVAudioFormat
+    private var channels: Int { Int(format.channelCount) }
+
+    init(stereo: Bool = false) {
+        format = stereo ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100,
+                                        channels: 2, interleaved: true)! : HybridAudioAnalysisFormat.pcm
+    }
+
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var resampler: OpaquePointer?
     private var resamplerInputLayout = AVChannelLayout()
@@ -114,6 +122,9 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
         }
         _ = avcodec_send_packet(context, nil)
         var chunks = try receiveAll(context)
+        if channels == 2, let resampler {
+            try appendResampledSamples(using: resampler, input: nil, count: 0)
+        }
         if let tail = emitPending(force: true) {
             chunks.append(tail)
         }
@@ -167,14 +178,14 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
         }
 
         var outputLayout = AVChannelLayout()
-        av_channel_layout_default(&outputLayout, 1)
+        av_channel_layout_default(&outputLayout, Int32(channels))
         defer { av_channel_layout_uninit(&outputLayout) }
 
         let allocation = swr_alloc_set_opts2(
             &resampler,
             &outputLayout,
             AV_SAMPLE_FMT_FLT,
-            Int32(HybridAudioAnalysisFormat.sampleRate),
+            Int32(self.format.sampleRate),
             &layout,
             format,
             rate,
@@ -187,7 +198,7 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
             swr_free(&resampler)
             av_channel_layout_uninit(&resamplerInputLayout)
             throw HybridAudioAnalysisError.decoderFailed(
-                "FFmpeg could not initialize mono 48 kHz resampling"
+                "FFmpeg could not initialize audio resampling"
             )
         }
         resamplerInputFormat = format
@@ -202,6 +213,15 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
         guard input.nb_samples > 0 else { return nil }
         let format = AVSampleFormat(rawValue: input.format)
         var layout = input.ch_layout
+        if channels == 2 {
+            guard layout.nb_channels == 2 else { throw HybridFingerprintAudioError.audioTrackUnavailable }
+            if layout.order != AV_CHANNEL_ORDER_UNSPEC {
+                guard av_channel_layout_channel_from_index(&layout, 0) == AV_CHAN_FRONT_LEFT,
+                      av_channel_layout_channel_from_index(&layout, 1) == AV_CHAN_FRONT_RIGHT else {
+                    throw HybridFingerprintAudioError.audioTrackUnavailable
+                }
+            }
+        }
         let rate = input.sample_rate
         guard av_get_bytes_per_sample(format) > 0, rate > 0, av_channel_layout_check(&layout) != 0 else {
             Self.recordInvalidFrame(input, reason: "invalid_configuration")
@@ -222,7 +242,7 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
             : nil
         let runningPTS = anchorPTS.map {
             $0 + Double(samplesSinceAnchor)
-                / HybridAudioAnalysisFormat.sampleRate
+                / self.format.sampleRate
         }
         let startsNewTimeline: Bool
         if let framePTS, let runningPTS {
@@ -295,7 +315,7 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
         guard maximumOutput > 0 else {
             return
         }
-        var output = [Float](repeating: 0, count: maximumOutput)
+        var output = [Float](repeating: 0, count: maximumOutput * channels)
         let converted: Int32 = output.withUnsafeMutableBytes { raw in
             var outputPointer: UnsafeMutablePointer<UInt8>? =
                 raw.baseAddress?.assumingMemoryBound(to: UInt8.self)
@@ -312,9 +332,9 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
             return
         }
         if pending.isEmpty, let anchorPTS {
-            pendingStartPTS = anchorPTS + Double(samplesSinceAnchor) / HybridAudioAnalysisFormat.sampleRate
+            pendingStartPTS = anchorPTS + Double(samplesSinceAnchor) / self.format.sampleRate
         }
-        pending.append(contentsOf: output.prefix(Int(converted)))
+        pending.append(contentsOf: output.prefix(Int(converted) * channels))
         samplesSinceAnchor += Int64(converted)
     }
 
@@ -341,15 +361,15 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
         force: Bool
     ) -> HybridDecodedAudioChunk? {
         guard !pending.isEmpty,
-              force || pending.count >= Self.minimumSamplesPerChunk,
+              force || pending.count / channels >= Self.minimumSamplesPerChunk,
               let buffer = AVAudioPCMBuffer(
-                pcmFormat: HybridAudioAnalysisFormat.pcm,
-                frameCapacity: AVAudioFrameCount(pending.count)
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(pending.count / channels)
               ),
               let output = buffer.floatChannelData?[0] else {
             return nil
         }
-        buffer.frameLength = AVAudioFrameCount(pending.count)
+        buffer.frameLength = AVAudioFrameCount(pending.count / channels)
         pending.withUnsafeBufferPointer { input in
             guard let baseAddress = input.baseAddress else {
                 return
@@ -361,7 +381,7 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
             ptsSeconds: pendingStartPTS
         )
         pendingStartPTS +=
-            Double(pending.count) / HybridAudioAnalysisFormat.sampleRate
+            Double(pending.count / channels) / self.format.sampleRate
         pending.removeAll(keepingCapacity: true)
         return chunk
     }
