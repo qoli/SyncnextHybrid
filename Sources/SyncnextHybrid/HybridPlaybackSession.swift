@@ -1087,7 +1087,7 @@ public final class HybridPlaybackSession:
 
     /// Selected stereo on the source timeline. This reader never seeks or installs a tap on the player.
     public func stereoEnhancementAudio(in range: Range<Double>, trackID: Int, revision: UInt64) async throws -> HybridFingerprintAudioBatch {
-        guard !stopped, supportsIndependentStereoAudio, revision == snapshot.audioSelectionRevision,
+        guard !stopped, supportsIndependentStereoAudio, revision == audioSelectionRevision,
               let track = engine.audioTracks.first(where: { $0.id == trackID && $0.channels == 2 }),
               engine.activeAudioTrackIndex == trackID else { throw HybridFingerprintAudioError.audioTrackUnavailable }
         let generation = audioTapSourceGeneration
@@ -1100,7 +1100,7 @@ public final class HybridPlaybackSession:
         let result = try await HybridFingerprintWork.run {
             try await HybridIndependentFingerprintAudio.decode(source: source, range: range, stereo: true)
         }
-        guard !stopped, generation == audioTapSourceGeneration, revision == snapshot.audioSelectionRevision,
+        guard !stopped, generation == audioTapSourceGeneration, revision == audioSelectionRevision,
               engine.activeAudioTrackIndex == trackID else { throw HybridFingerprintAudioError.sessionChanged }
         return result
     }
@@ -1782,35 +1782,31 @@ public final class HybridPlaybackSession:
             }
             .store(in: &observations)
 
-        engine.$activeAudioTrackIndex
-            .sink { [weak self] selectedID in
-                Task { @MainActor in
-                    guard let self else {
-                        return
-                    }
-                    let selectionChanged =
-                        self.snapshot.selectedAudioTrackID != selectedID
-                    if selectionChanged {
-                        let previousRevision = self.audioSelectionRevision
-                        self.audioSelectionRevision &+= 1
-                        self.cancelFingerprintOperations(reason: "audio-selection-changed")
-                        HybridDiagnosticEmitter.emit(
-                            "SYNCNEXT_HYBRID_AUDIO_SELECTION "
-                                + "session=\(self.diagnosticsID) "
-                                + "event=revision-changed "
-                                + "source=activeAudioTrackIndex "
-                                + "oldRevision=\(previousRevision) "
-                                + "newRevision=\(self.audioSelectionRevision) "
-                                + "snapshotTrack=\(self.snapshot.selectedAudioTrackID.map(String.init) ?? "nil") "
-                                + "engineTrack=\(selectedID.map(String.init) ?? "nil") "
-                                + "time=\(String(format: "%.3f", self.engine.currentTime)) "
-                                + "item=\(self.nativePlayerItemIdentity())"
-                        )
-                    }
-                    self.refreshMenusAndSnapshot()
-                }
+        HybridAudioSelectionObservation.observe(
+            engine.$activeAudioTrackIndex,
+            onChange: { [weak self] selectedID in
+                guard let self, !self.stopped else { return }
+                let previousRevision = self.audioSelectionRevision
+                self.audioSelectionRevision &+= 1
+                self.cancelFingerprintOperations(reason: "audio-selection-changed")
+                HybridDiagnosticEmitter.emit(
+                    "SYNCNEXT_HYBRID_AUDIO_SELECTION "
+                        + "session=\(self.diagnosticsID) "
+                        + "event=revision-changed "
+                        + "source=activeAudioTrackIndex "
+                        + "oldRevision=\(previousRevision) "
+                        + "newRevision=\(self.audioSelectionRevision) "
+                        + "snapshotTrack=\(self.snapshot.selectedAudioTrackID.map(String.init) ?? "nil") "
+                        + "engineTrack=\(selectedID.map(String.init) ?? "nil") "
+                        + "time=\(String(format: "%.3f", self.engine.currentTime)) "
+                        + "item=\(self.nativePlayerItemIdentity())"
+                )
+            },
+            refresh: { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.refreshMenusAndSnapshot()
             }
-            .store(in: &observations)
+        ).store(in: &observations)
 
         engine.$activeSubtitleTrackIndex
             .sink { [weak self] _ in
@@ -1937,6 +1933,7 @@ public final class HybridPlaybackSession:
                                 engineDuration: engine.duration
                             ),
                         rate: requestedRate,
+                        audioSelectionRevision: audioSelectionRevision,
                         selectedAudioTrackID:
                             engine.activeAudioTrackIndex,
                         selectedSubtitleTrackID:

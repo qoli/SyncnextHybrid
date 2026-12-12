@@ -110,6 +110,11 @@ progress 以 `waitingForPlayback` 區分等待素材，實際取樣時才進入 
 App 等待時收起分析進度並保留片頭結果，取樣與比對完成後才標記完成。
 Session stop、呼叫方取消與音軌變更會撤銷
 分析；獨立 reader 的取消會關閉自己擁有的 HTTP producer。
+音軌版本 `audioSelectionRevision` 以 Aether 首次發布的選中音軌為基準。
+每次選中 ID 改變（含切入或離開 `nil`）時，Hybrid 同步遞增版本並取消舊指紋工作，
+等引擎寫入新值後再刷新選單與快照。單獨更新音軌清單或重複發布同一 ID 不遞增版本。
+`swift test --filter HybridAudioSelectionObservationTests` 涵蓋原生 HLS 先更新清單再發布選中音軌、
+重複通知及快速來回切換。
 
 獨立解碼器按每幀的取樣格式、取樣率與聲道配置選用重取樣器。配置變更時先處理同一時間軸
 上的延遲樣本，再以新配置繼續產出 48 kHz mono PCM。缺少預期的音訊資料平面時回報解碼錯誤。
