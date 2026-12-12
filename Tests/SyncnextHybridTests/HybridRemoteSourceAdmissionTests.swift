@@ -4,6 +4,22 @@ import XCTest
 @testable import SyncnextHybrid
 
 final class HybridRemoteSourceAdmissionTests: XCTestCase {
+    func testSurroundIsOptInAndFollowsEngineOwnedPlayback() throws {
+        let url = try XCTUnwrap(URL(string: "https://admission-fixture.invalid/video"))
+        let original = try HybridPlaybackRequest(url: url)
+        XCTAssertFalse(original.stereoSurround)
+        let request = try HybridPlaybackRequest(url: url, stereoSurround: true)
+        let renewed = try request.replacingSource(url: url, httpHeaders: [:], initialPosition: 30)
+        XCTAssertTrue(renewed.stereoSurround)
+        for admission in [HybridRemoteSourceAdmission.aetherDefault(.confirmedNonHLS), .hlsVOD, .hlsLive,
+                          .hlsVODHEVCMPEGTS(duration: 6, evidence: .standardStreamType(0x24))] {
+            let plan = HybridPlaybackPlan.make(request: renewed, externalSubtitles: [], admission: admission)
+            XCTAssertEqual(plan.options.audioShaping.stereoSurround, !plan.options.nativeRemoteHLS)
+            let standard = HybridPlaybackPlan.make(request: original, externalSubtitles: [], admission: admission)
+            XCTAssertFalse(standard.options.audioShaping.isActive)
+        }
+    }
+
     #if DEBUG
     func testStartupProbeQualificationLeavesHLSAndLiveBudgetsUnchanged() throws {
         var request = try HybridPlaybackRequest(url: URL(string: "https://probe.fixture.invalid/media")!)

@@ -1081,34 +1081,25 @@ public final class HybridPlaybackSession:
         return (track.channels, track.channelLayout, track.isAtmos || track.isDTSX)
     }
 
-    public var supportsIndependentStereoAudio: Bool {
-        guard !engine.isLive, !sourceAdmission.isLiveHLS else { return false }
-        // A second ranged cursor can invalidate playback on single-transfer cloud proxies.
-        return request.url.isFileURL || !HybridFingerprintAudioProviderResolver.requiresPlaybackCache(admission: sourceAdmission)
+    /// True only when Aether has built the selected stereo track's shaping pipeline.
+    public var stereoSurroundApplied: Bool {
+        guard !stopped, engine.audioShaping.stereoSurround, engine.audioShapingState == .applied,
+              let source = selectedAudioChannels else { return false }
+        return source.count == 2 && !source.objectAudio
     }
 
-    /// Selected stereo on the source timeline. This reader never seeks or installs a tap on the player.
-    public func stereoEnhancementAudio(in range: Range<Double>, trackID: Int, revision: UInt64) async throws -> HybridFingerprintAudioBatch {
-        guard !stopped, supportsIndependentStereoAudio, revision == audioSelectionRevision,
-              let track = engine.audioTracks.first(where: { $0.id == trackID && $0.channels == 2 }),
-              engine.activeAudioTrackIndex == trackID else { throw HybridFingerprintAudioError.audioTrackUnavailable }
-        let generation = audioTapSourceGeneration
-        let source: HybridIndependentFingerprintAudioSource
-        if sourceAdmission.isConfirmedHLS {
-            source = .remoteHLS(.init(url: request.url, httpHeaders: request.httpHeaders, selection: try await nativeHLSAudioSelection()))
-        } else {
-            source = .demuxer(url: request.url, httpHeaders: request.httpHeaders, selectedTrack: track)
-        }
-        let result = try await HybridFingerprintWork.run {
-            try await HybridIndependentFingerprintAudio.decode(source: source, range: range, stereo: true)
-        }
-        guard !stopped, generation == audioTapSourceGeneration, revision == audioSelectionRevision,
-              engine.activeAudioTrackIndex == trackID else { throw HybridFingerprintAudioError.sessionChanged }
-        return result
+    public func setStereoSurround(_ enabled: Bool) {
+        guard !stopped, engine.videoRoute != .remoteBypass else { return }
+        var shaping = engine.audioShaping
+        guard shaping.stereoSurround != enabled else { return }
+        shaping.stereoSurround = enabled
+        HybridDiagnosticEmitter.emit(
+            "SYNCNEXT_HYBRID_SURROUND session=\(diagnosticsID) requested=\(enabled) route=\(engine.videoRoute.rawValue)"
+        )
+        engine.setAudioShaping(shaping)
     }
 
-    /// Independent decoder PTS relative to the container origin, at the current presentation clock.
-    public var stereoEnhancementTime: Double {
+    private var sourcePresentationTime: Double {
         if let native = nativeVideoPlayer {
             let itemTime = native.currentTime().seconds
             if let pts = engine.presentationAxisMap.sourceSeconds(forItemSeconds: itemTime) {
@@ -1120,12 +1111,6 @@ public final class HybridPlaybackSession:
             return CMTimebaseGetTime(timebase).seconds - engine.subtitleTimestampOrigin
         }
         return .nan
-    }
-
-    /// Volume of the actual audio transport, including software playback behind the silent AVKit proxy.
-    public var sourceAudioVolume: Float {
-        get { engine.volume }
-        set { engine.volume = newValue }
     }
 
     public func fingerprintAudio(
@@ -2155,7 +2140,7 @@ public final class HybridPlaybackSession:
     private var runningProxyPresentationTime: Double? {
         if let player = nativeVideoPlayer {
             guard player.timeControlStatus == .playing else { return nil }
-            return stereoEnhancementTime
+            return sourcePresentationTime
         }
         guard let base = engine.softwarePresentationTimebase,
               CMTimebaseGetEffectiveRate(base) > 0 else { return nil }

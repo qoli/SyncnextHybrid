@@ -26,7 +26,6 @@ enum HybridIndependentFingerprintAudio {
         source: HybridIndependentFingerprintAudioSource,
         range: Range<Double>,
         hlsSession: URLSession? = nil,
-        stereo: Bool = false,
         deadlineSeconds: Double = HybridFingerprintAudioRequest
             .defaultDeadlineSeconds,
         onProgress: HybridFingerprintAudioProgressHandler? = nil
@@ -37,7 +36,7 @@ enum HybridIndependentFingerprintAudio {
             do {
                 try Task.checkCancellation()
                 let batch = try await decode(
-                    source: source, range: range, hlsSession: hlsSession, stereo: stereo,
+                    source: source, range: range, hlsSession: hlsSession,
                     deadlineSeconds: deadlineSeconds, onProgress: onProgress, input: input
                 )
                 try Task.checkCancellation()
@@ -55,7 +54,6 @@ enum HybridIndependentFingerprintAudio {
         source: HybridIndependentFingerprintAudioSource,
         range: Range<Double>,
         hlsSession: URLSession?,
-        stereo: Bool,
         deadlineSeconds: Double,
         onProgress: HybridFingerprintAudioProgressHandler?,
         input: HybridAudioSourceCancellation
@@ -166,8 +164,8 @@ enum HybridIndependentFingerprintAudio {
         }
         demuxer.discardAllStreamsExcept([Int32(selected.id)])
 
-        let decoder = HybridFFmpegAudioDecoder(stereo: stereo)
-        let outputRate = stereo ? 44100.0 : HybridAudioAnalysisFormat.sampleRate
+        let decoder = HybridFFmpegAudioDecoder()
+        let outputRate = HybridAudioAnalysisFormat.sampleRate
         defer { decoder.close() }
         do {
             try decoder.open(

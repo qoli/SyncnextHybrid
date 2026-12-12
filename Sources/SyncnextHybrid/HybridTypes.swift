@@ -45,6 +45,8 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
     public let preferredForwardBufferDuration: TimeInterval
     /// TrueHD Atmos / DTS:X rendering. Off preserves the existing audio path.
     public let objectAudioRendering: HybridObjectAudioRendering
+    /// Request matrix surround for stereo on an eligible output route.
+    public let stereoSurround: Bool
     /// Requests Profile 7 FEL composition; Aether owns effective media routing.
     public let preferDualLayerDolbyVision: Bool
 
@@ -65,6 +67,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
         preferredSubtitleLanguages: [String] = [],
         preferredForwardBufferDuration: TimeInterval = HybridVODBufferDuration.defaultSeconds,
         objectAudioRendering: HybridObjectAudioRendering = .off,
+        stereoSurround: Bool = false,
         preferDualLayerDolbyVision: Bool = false,
         initialAudioTrackID: Int32? = nil
     ) throws {
@@ -85,6 +88,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
         self.preferredSubtitleLanguages = preferredSubtitleLanguages
         self.preferredForwardBufferDuration = preferredForwardBufferDuration
         self.objectAudioRendering = objectAudioRendering
+        self.stereoSurround = stereoSurround
         self.preferDualLayerDolbyVision = preferDualLayerDolbyVision
     }
 
@@ -102,6 +106,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
             preferredSubtitleLanguages: preferredSubtitleLanguages,
             preferredForwardBufferDuration: preferredForwardBufferDuration,
             objectAudioRendering: objectAudioRendering,
+            stereoSurround: stereoSurround,
             preferDualLayerDolbyVision: preferDualLayerDolbyVision,
             initialAudioTrackID: initialAudioTrackID ?? self.initialAudioTrackID
         )

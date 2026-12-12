@@ -46,13 +46,8 @@ final class HybridFFmpegAudioDecoder: @unchecked Sendable {
     )
     #endif
 
-    private let format: AVAudioFormat
+    private let format = HybridAudioAnalysisFormat.pcm
     private var channels: Int { Int(format.channelCount) }
-
-    init(stereo: Bool = false) {
-        format = stereo ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100,
-                                        channels: 2, interleaved: true)! : HybridAudioAnalysisFormat.pcm
-    }
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var resampler: OpaquePointer?

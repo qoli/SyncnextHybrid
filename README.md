@@ -69,6 +69,15 @@ source／AVPlayer 時鐘、generation、音軌、player／item identity 及 publ
 擁有；只修正已 admitted 的直接 VOD media playlist，保留原始資源、headers 與
 來源身份。錯誤、取消與 listener 清理由同一 session 處理。
 
+立體聲環繞增強由 `HybridPlaybackRequest.stereoSurround` 與
+`HybridPlaybackSession.setStereoSurround(_:)` 交給 Aether 的 AudioShaping。
+Patch 0016 在軟解和音訊橋接的共同處理階段接受交錯 Float32 雙聲道，
+依處理取樣率計算濾波與延遲，輸出 FL、FR、FC、LFE、左環繞、右環繞。
+重設時清除濾波歷史。原有音訊時間軸、限幅器與輸出格式轉換繼續生效。
+`stereoSurroundApplied` 表示選中音軌已套用處理，實際喇叭輸出另由宿主確認。
+原生遠端 HLS 不提供此處理。相關測試在 AetherEngine 的 `AudioShapingTests`
+與本套件的 `HybridRemoteSourceAdmissionTests`。
+
 Fingerprint V2 的 bounded PCM、明確 source／coverage 失敗下的既有 AAC extraction
 與 matcher 入口，由 session 與
 [RepeatedSegmentFingerprint.swift](Sources/SyncnextHybrid/RepeatedSegmentFingerprint.swift)
