@@ -5,11 +5,81 @@ final class HybridProxyClientRecoveryTests: XCTestCase {
     private var recovery = HybridProxyClientRecovery.idle
 
     private func sample(
-        _ uptime: Double, _ lag: Double, waiting: Bool = false, generation: UInt64 = 6
+        _ uptime: Double, _ lag: Double, waiting: Bool = false, generation: UInt64 = 6,
+        rendererReady: Bool = true
     ) -> Bool {
         recovery.shouldCorrect(
-            generation: generation, waiting: waiting, lag: lag, uptime: uptime
+            generation: generation, waiting: waiting, rendererReady: rendererReady,
+            lag: lag, uptime: uptime
         )
+    }
+
+    func testLandingRequiresProgressBackToTargetAfterScheduledStart() {
+        var gate = HybridProxySeekStability(generation: 33, target: 85.44)
+        // Aether reported 85.44 while the timebase still read 75.44.
+        XCTAssertFalse(gate.observe(generation: 33, serverTime: 85.44, runningTime: 75.44))
+        XCTAssertFalse(gate.observe(generation: 33, serverTime: 85.44, runningTime: nil))
+        XCTAssertFalse(gate.observe(generation: 33, serverTime: 85.44, runningTime: 85.193))
+        XCTAssertFalse(gate.observe(generation: 33, serverTime: 85.6, runningTime: 85.35))
+        XCTAssertTrue(gate.observe(generation: 33, serverTime: 85.69, runningTime: 85.44))
+        XCTAssertFalse(gate.observe(generation: 33, serverTime: 85.7, runningTime: 85.44))
+        XCTAssertFalse(gate.observe(generation: 33, serverTime: 85.7, runningTime: 85.43))
+    }
+
+    func testRewindRejectsOldClockAndSupersededGeneration() {
+        var gate = HybridProxySeekStability(generation: 6, target: 125.44)
+        XCTAssertFalse(gate.observe(generation: 6, serverTime: 125.44, runningTime: 135.44))
+        XCTAssertFalse(gate.observe(generation: 6, serverTime: 125.45, runningTime: 135.45))
+        XCTAssertFalse(gate.observe(generation: 5, serverTime: 125.46, runningTime: 125.45))
+        // Both ticks may arrive after the renderer crossed the target.
+        XCTAssertFalse(gate.observe(generation: 6, serverTime: 125.75, runningTime: 125.5))
+        XCTAssertTrue(gate.observe(generation: 6, serverTime: 126, runningTime: 125.75))
+        XCTAssertFalse(gate.observe(generation: 7, serverTime: 126.25, runningTime: 126))
+        gate.interrupt()
+        XCTAssertFalse(gate.observe(generation: 6, serverTime: 126.5, runningTime: 126.25))
+    }
+
+    func testInvalidOrHeldClockCannotBridgeObservations() {
+        var gate = HybridProxySeekStability(generation: 1, target: 0)
+        for time: Double? in [nil, .nan, .infinity, -.infinity] {
+            XCTAssertFalse(gate.observe(generation: 1, serverTime: 1, runningTime: 0.75))
+            XCTAssertFalse(gate.observe(generation: 1, serverTime: 1, runningTime: time))
+            XCTAssertFalse(gate.observe(generation: 1, serverTime: 1.25, runningTime: 1))
+        }
+        XCTAssertFalse(gate.observe(generation: 1, serverTime: .nan, runningTime: 1.25))
+    }
+
+    func testEarlyAudioRestartCannotAuthorizeCorrectionToDistantServer() {
+        var gate = HybridProxySeekStability(generation: 6, target: 75.44)
+        XCTAssertFalse(sample(0, 1, waiting: true, rendererReady: false))
+        for t in [0.0, 0.5, 2, 3, 4] {
+            let ready = gate.observe(generation: 6, serverTime: 75.969 + t, runningTime: 73.724 + t)
+            XCTAssertFalse(ready)
+            XCTAssertFalse(sample(t, 1, rendererReady: ready))
+        }
+        // Preserve the client wait and require a fresh confirmation interval.
+        XCTAssertFalse(sample(5, 1, rendererReady: true))
+        XCTAssertFalse(sample(5.25, 1, rendererReady: false))
+        XCTAssertFalse(sample(6, 1, rendererReady: true))
+        XCTAssertTrue(sample(6.25, 1, rendererReady: true))
+    }
+
+    func testOnlyStablePostTargetSamplesCountTowardLagConfirmation() {
+        var gate = HybridProxySeekStability(generation: 6, target: 75.44)
+        func tick(_ t: Double, _ clock: Double?, waiting: Bool = false) -> Bool {
+            let ready = gate.observe(generation: 6, serverTime: 75.44 + t, runningTime: clock)
+            return sample(t, 0.8, waiting: waiting, rendererReady: ready)
+        }
+        XCTAssertFalse(tick(0, nil, waiting: true))
+        XCTAssertFalse(tick(0.1, 75.29))
+        XCTAssertFalse(tick(0.2, 75.39))
+        XCTAssertFalse(tick(0.5, 75.69))
+        XCTAssertFalse(tick(0.75, 75.69)) // The clock stopped advancing.
+        XCTAssertFalse(tick(1, 76.19))
+        XCTAssertTrue(tick(1.25, 76.44))
+        XCTAssertFalse(tick(1.5, 76.69, waiting: true))
+        recovery.didComplete(generation: 6)
+        XCTAssertFalse(tick(2, 77.19))
     }
 
     func testVP9WaitAndResumeCorrectOnlyThePersistentClientLag() {

@@ -297,15 +297,29 @@ fixture 略過）、Device／Simulator 建置通過。AirPlay 未驗，不由時
 在等候下一段 HLS 時停住，讓持續播放的畫面超前。驗收需要同時比較 AVPlayer
 時間與畫面時鐘，僅檢查兩端各自能前進無法發現固定偏差。
 
-Hybrid 在 Server 既有的狀態更新中觀察 client。Server 正在播放、同代兩端
-已完成定位且 renderer 未持有時鐘時，若 AVPlayer 從等待恢復播放後仍落後
-Server 超過 0.5 秒，且相隔至少 0.25 秒的取樣持續確認落後，僅將載體
-AVPlayer 定位到當下的 Server 時間一次。校正不發送 Aether seek、不新增
-generation，也不改變播放速率。校正引發的等待不能重複觸發校正，須先恢復
-同步才可處理下一次獨立等待。暫停、路由變更或新導航會清除先前的判斷。
+Hybrid 在 Server 既有的狀態更新中觀察 client。Aether 回應時，呈現時鐘
+仍可能停在舊位置，或先停在目標，預捲後再由較早的時間起跑。前一次恢復
+播放的通知也可能在下一次請求後才抵達。因此定位回應、速率通知和單一
+時間讀值都不足以證明呈現時鐘已穩定。
+
+每次導航先丟棄舊的校正記錄。只接受當代 Aether 回應，在 Server 正在播放、
+同代兩端均已完成定位且 renderer 未持有時鐘時，觀察播放軸上的實際呈現
+時間。軟解讀取運行中的 timebase 並扣除來源原點。連續兩筆有效取樣須各自
+距 Server 不超過 0.5 秒，後一筆須向前且已到達或越過本次目標。這項判定
+只限制載體的自動校正，不阻擋 seek 回應、播放恢復或 HLS 供片，也不回寫
+Server 的 playhead。首次導航前維持原有的 client 等待判定。
+
+AVPlayer 從等待恢復播放後，若仍落後 Server 超過 0.5 秒，且相隔至少
+0.25 秒的穩定取樣持續確認落後，僅將載體 AVPlayer 定位到當下的 Server
+時間一次。時鐘未穩定時可記住本次 client 等待，但不累計確認時間。校正
+不發送 Aether seek、不新增 generation，也不改變播放速率。校正引發的等待
+不能重複觸發校正，須先恢復同步才可處理下一次獨立等待。暫停、路由變更
+或新導航會清除先前的判斷。
 
 以 `client-correction-began`／`client-correction-completed` 核對同一代的
-校正。完成回呼只代表 AVPlayer 定位結果，仍須確認其後持續播放的時間差。
+校正。開始時的 `presentationTime`、`clientTime` 與 `target` 分別是呈現、
+載體及 Server 時間。完成回呼只代表 AVPlayer 定位結果，仍須確認其後
+持續播放的時間差。
 單元測試入口為 `HybridProxyClientRecoveryTests`、`HybridHLSProxyPlaylistTests`
 及 `HybridSeekTransportTests`。
 

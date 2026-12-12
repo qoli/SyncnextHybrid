@@ -267,6 +267,7 @@ public final class HybridPlaybackSession:
     private var completedProxyClientSeekGenerations: Set<UInt64> = []
     private var pendingProxyClientSeekGeneration: UInt64?
     private var proxyClientRecovery = HybridProxyClientRecovery.idle
+    private var proxySeekStability: HybridProxySeekStability?
     private struct PendingServerSeekContext {
         let oldTime: Double
         let origin: HybridProxyNavigation.Origin
@@ -1913,6 +1914,7 @@ public final class HybridPlaybackSession:
         }
         if newRoute != .avKitProxy {
             proxyClientRecovery = .idle
+            proxySeekStability = nil
             proxyNavigationTasks.values.forEach { $0.cancel() }
             proxyNavigationTasks.removeAll()
         }
@@ -2149,6 +2151,17 @@ public final class HybridPlaybackSession:
         }
     }
 
+    /// Time on the playback axis, excluding a paused or prerolling renderer.
+    private var runningProxyPresentationTime: Double? {
+        if let player = nativeVideoPlayer {
+            guard player.timeControlStatus == .playing else { return nil }
+            return stereoEnhancementTime
+        }
+        guard let base = engine.softwarePresentationTimebase,
+              CMTimebaseGetEffectiveRate(base) > 0 else { return nil }
+        return CMTimebaseGetTime(base).seconds - engine.subtitleTimestampOrigin
+    }
+
     /// Use the Server's existing state ticks. This is a carrier-only repair,
     /// with no navigation, rate command or renderer seek.
     private func observeProxyClientRecovery(_ state: HybridHLSTimelineState) {
@@ -2161,16 +2174,25 @@ public final class HybridPlaybackSession:
               !engine.isSeeking, !engine.isClockHeld,
               avPlayer === player, status != .paused else {
             proxyClientRecovery = .idle
+            proxySeekStability?.interrupt()
             return
         }
+        let presentationTime = generation == 0 ? nil : runningProxyPresentationTime
+        let rendererReady = proxySeekStability?.observe(
+            generation: generation,
+            serverTime: state.currentTime,
+            runningTime: presentationTime
+        ) ?? (generation == 0)
         guard proxyClientRecovery.shouldCorrect(
             generation: generation,
             waiting: status == .waitingToPlayAtSpecifiedRate,
+            rendererReady: rendererReady,
             lag: state.currentTime - player.currentTime().seconds,
             uptime: ProcessInfo.processInfo.systemUptime
         ) else { return }
         proxyDiagnostics(
             "client-correction-began", "generation=\(generation)",
+            "presentationTime=\(HybridPlaybackClockDiagnostics.number(presentationTime))",
             "clientTime=\(player.currentTime().seconds)", "target=\(state.currentTime)"
         )
         player.seek(
@@ -2300,6 +2322,8 @@ public final class HybridPlaybackSession:
     private func forwardProxySeekToAether(
         _ navigation: HybridProxyNavigation
     ) {
+        proxyClientRecovery = .idle
+        proxySeekStability = nil
         proxyDiagnostics(
             "navigation-forwarded-to-aether",
             "generation=\(navigation.generation)",
@@ -2359,7 +2383,10 @@ public final class HybridPlaybackSession:
                 guard acknowledged else { return .superseded }
                 switch disposition {
                 case .none:
-                    break
+                    self.proxySeekStability = HybridProxySeekStability(
+                        generation: navigation.generation,
+                        target: navigation.targetTime
+                    )
                 case .parked:
                     self.commandProxyRate(0, reason: "seek-parked-at-end")
                 case .completed:

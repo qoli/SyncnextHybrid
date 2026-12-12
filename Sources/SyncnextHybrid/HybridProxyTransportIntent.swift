@@ -1,5 +1,40 @@
 import Foundation
 
+/// A seek response can precede the timebase change. Sample only after that
+/// response, on the Server's existing ticks, without driving either clock.
+struct HybridProxySeekStability {
+    let generation: UInt64
+    let target: Double
+    private var previousTime: Double?
+
+    init(generation: UInt64, target: Double) {
+        self.generation = generation
+        self.target = target
+    }
+
+    mutating func interrupt() {
+        previousTime = nil
+    }
+
+    mutating func observe(
+        generation: UInt64,
+        serverTime: Double,
+        runningTime: Double?
+    ) -> Bool {
+        guard generation == self.generation else { return false }
+        // A previous landing can still be visible after a rewind. Also avoid
+        // pulling the carrier ahead when the renderer restarted far too early.
+        guard let time = runningTime, time.isFinite,
+              abs(serverTime - time) <= HybridProxyClientRecovery.lagThreshold else {
+            previousTime = nil
+            return false
+        }
+        defer { previousTime = time }
+        guard let previousTime else { return false }
+        return time > previousTime && time >= target
+    }
+}
+
 /// A carrier can run out of HLS segments while the Server keeps playing.
 /// Only a measured wait followed by sustained lag can trigger a client seek.
 enum HybridProxyClientRecovery {
@@ -9,12 +44,13 @@ enum HybridProxyClientRecovery {
     case correcting(UInt64)
     case settling(UInt64)
 
-    private static let lagThreshold = 0.5
+    fileprivate static let lagThreshold = 0.5
     private static let confirmationInterval = 0.25
 
     mutating func shouldCorrect(
         generation: UInt64,
         waiting: Bool,
+        rendererReady: Bool,
         lag: @autoclosure () -> Double,
         uptime: TimeInterval
     ) -> Bool {
@@ -29,6 +65,12 @@ enum HybridProxyClientRecovery {
             self = .waiting(generation)
             return false
         case .waiting(generation), .confirming(generation, _):
+            // Keep the actual wait, but never count unstable time toward
+            // the sustained lag required for a correction.
+            guard rendererReady else {
+                self = .waiting(generation)
+                return false
+            }
             let delta = lag()
             guard delta.isFinite, delta > Self.lagThreshold else {
                 self = .idle
