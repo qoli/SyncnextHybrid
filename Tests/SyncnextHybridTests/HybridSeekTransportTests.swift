@@ -67,6 +67,7 @@ final class HybridSeekTransportTests: XCTestCase {
 
         try await HybridSeekTransport.perform(
             engine: engine, target: target, intent: .position,
+            proxyOrigin: .avKit,
             isCurrent: { timeline.isCurrent(generation) },
             acceptLanding: {
                 XCTAssertEqual(engine.commands, [.seek(target)])
@@ -75,18 +76,32 @@ final class HybridSeekTransportTests: XCTestCase {
         )
 
         XCTAssertEqual(engine.commands, [.seek(target), .rate(1.5), .play])
+        XCTAssertEqual(engine.exactSeeks, [true])
         XCTAssertEqual(timeline.state.phase, .playing)
     }
 
-    func testAutomaticSkipRequiresExactLandingWhilePositionKeepsOrdinarySeek() async throws {
-        for intent in [HybridPlaybackSeekIntent.position, .automaticSkip] {
-            let engine = RecordingSeekEngine()
-            try await HybridSeekTransport.perform(
-                engine: engine, target: 23, intent: intent,
+    func testAVKitRewindAndForwardUseExactPositionWithoutChangingTailIntent() async throws {
+        let engine = RecordingSeekEngine()
+        for target in [63.912, 53.911, 44.111, 34.111, 47.708, engine.duration] {
+            let result = try await HybridSeekTransport.perform(
+                engine: engine, target: target, intent: .position, proxyOrigin: .avKit,
                 isCurrent: { true }, acceptLanding: { _ in .preserveTransport }
             )
-            XCTAssertEqual(engine.exactSeeks, [intent == .automaticSkip])
-            XCTAssertEqual(engine.currentTime, 23)
+            XCTAssertEqual(engine.exactSeeks.last, true)
+            XCTAssertEqual(result, target == engine.duration ? .parked : HybridSeekEndDisposition.none)
+        }
+    }
+
+    func testProgrammaticAndNativePositionKeepOrdinarySeek() async throws {
+        for origin in [nil, HybridProxyNavigation.Origin.programmatic] {
+            let engine = RecordingSeekEngine()
+            for intent in [HybridPlaybackSeekIntent.position, .automaticSkip] {
+                try await HybridSeekTransport.perform(
+                    engine: engine, target: 23, intent: intent, proxyOrigin: origin,
+                    isCurrent: { true }, acceptLanding: { _ in .preserveTransport }
+                )
+            }
+            XCTAssertEqual(engine.exactSeeks, [false, true])
         }
     }
 

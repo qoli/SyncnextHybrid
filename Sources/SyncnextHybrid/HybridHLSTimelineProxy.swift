@@ -10,6 +10,7 @@ enum HybridHLSProxySupplyPhase: Equatable {
 struct HybridHLSProxyMaterial: Equatable {
     let phase: HybridHLSProxySupplyPhase
     let bufferedThrough: Double
+    var renderedPlaybackTime: Double?
 }
 
 enum HybridHLSProxyMaterialPolicy {
@@ -67,14 +68,22 @@ enum HybridHLSProxyReleasePolicy {
         segmentStart: Double,
         authoritativePlayhead: Double,
         bufferedThrough: Double,
+        renderedPlaybackTime: Double? = nil,
         duration: Double,
         lead: Double
     ) -> Bool {
-        // AVPlayer needs several carrier segments before it will run. A
-        // ready renderer can have less real material ahead than that.
-        let requiredMaterial = min(segmentStart, authoritativePlayhead)
+        // The Server advances between renderer samples. Requiring a short
+        // decoder buffer to overtake that moving clock can starve AVPlayer.
+        // Bound the carrier lead by BOTH clocks when the sample is older.
+        var supplyPosition = authoritativePlayhead
+        if bufferedThrough <= authoritativePlayhead,
+           let renderedPlaybackTime, renderedPlaybackTime.isFinite,
+           renderedPlaybackTime >= 0 {
+            supplyPosition = min(supplyPosition, renderedPlaybackTime)
+        }
+        let requiredMaterial = min(segmentStart, supplyPosition)
         return (requiredMaterial < bufferedThrough
-            && segmentStart < authoritativePlayhead + lead)
+            && segmentStart < supplyPosition + lead)
             || segmentStart >= duration - 0.001
     }
 }
@@ -749,6 +758,7 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
     private let lead: Double = 3
     private var playhead: Double
     private var bufferedThrough: Double
+    private var renderedPlaybackTime: Double?
     private var phase: HybridHLSProxySupplyPhase = .flowing
     private var pendingSeekGeneration: UInt64?
     private var stopped = false
@@ -769,6 +779,7 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
         condition.lock()
         phase = material.phase
         bufferedThrough = max(0, material.bufferedThrough)
+        renderedPlaybackTime = material.renderedPlaybackTime
         condition.broadcast()
         condition.unlock()
     }
@@ -786,6 +797,7 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
     func beginSeek(generation: UInt64) {
         condition.lock()
         pendingSeekGeneration = generation
+        renderedPlaybackTime = nil
         condition.broadcast()
         condition.unlock()
     }
@@ -843,6 +855,7 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
                     segmentStart: segmentStart,
                     authoritativePlayhead: playhead,
                     bufferedThrough: bufferedThrough,
+                    renderedPlaybackTime: renderedPlaybackTime,
                     duration: duration,
                     lead: lead
                 ) {
@@ -887,6 +900,7 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
                 + "segmentStart=\(segmentStart) "
                 + "playhead=\(playhead) "
                 + "bufferedThrough=\(bufferedThrough) "
+                + "renderedPlaybackTime=\(String(describing: renderedPlaybackTime)) "
                 + "phase=\(phase) "
                 + "pendingSeekGeneration="
                 + "\(String(describing: pendingSeekGeneration))"

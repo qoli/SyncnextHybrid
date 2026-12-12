@@ -149,6 +149,41 @@ final class HybridHLSProxyPlaylistTests: XCTestCase {
         )
     }
 
+    func testPlayingRendererWithShortBufferCanSupplyTheCarrierAfterRewind() {
+        // VP9 segment 76 previously waited 2.769 s as the Server kept
+        // advancing just ahead of the decoder's published buffer frontier.
+        XCTAssertTrue(HybridHLSProxyReleasePolicy.canRelease(
+            segmentStart: 76, authoritativePlayhead: 73.371, bufferedThrough: 73.333,
+            renderedPlaybackTime: 73.125, duration: 300, lead: 3
+        ))
+        // MPEG-2 needs the two following segments to start after a client seek.
+        for segment in [98.0, 99.0] {
+            XCTAssertTrue(HybridHLSProxyReleasePolicy.canRelease(
+                segmentStart: segment, authoritativePlayhead: 97.019, bufferedThrough: 96.896,
+                renderedPlaybackTime: 96.758, duration: 300, lead: 3
+            ))
+        }
+    }
+
+    func testShortBufferStillRequiresForwardMaterialAndLimitsCarrierLead() {
+        for renderedTime in [nil, .nan, -1, 73.333, 73.5, 73.0] as [Double?] {
+            XCTAssertFalse(HybridHLSProxyReleasePolicy.canRelease(
+                segmentStart: 76, authoritativePlayhead: 73.371, bufferedThrough: 73.333,
+                renderedPlaybackTime: renderedTime, duration: 300, lead: 3
+            ))
+        }
+        // A previous sample can never push demand beyond the Server's limit.
+        XCTAssertFalse(HybridHLSProxyReleasePolicy.canRelease(
+            segmentStart: 76, authoritativePlayhead: 73, bufferedThrough: 74,
+            renderedPlaybackTime: 73.9, duration: 300, lead: 3
+        ))
+        // A fully buffered source need not publish another buffer update.
+        XCTAssertTrue(HybridHLSProxyReleasePolicy.canRelease(
+            segmentStart: 76, authoritativePlayhead: 73.371, bufferedThrough: 300,
+            renderedPlaybackTime: 20, duration: 300, lead: 3
+        ))
+    }
+
     func testSeekTransientZeroRateDoesNotReplaceServerIntent() {
         XCTAssertFalse(
             HybridHLSProxyRateObservationPolicy.shouldAccept(

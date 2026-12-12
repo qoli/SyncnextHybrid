@@ -93,6 +93,7 @@ enum HybridSeekTransport {
         engine: any HybridSeekEngine,
         target: Double,
         intent: HybridPlaybackSeekIntent,
+        proxyOrigin: HybridProxyNavigation.Origin? = nil,
         isCurrent: () -> Bool,
         acceptLanding: (HybridSeekEndDisposition) -> Completion
     ) async throws -> HybridSeekEndDisposition? {
@@ -105,9 +106,10 @@ enum HybridSeekTransport {
             guard isCurrent() else { return nil }
         }
         try Task.checkCancellation()
-        // Segment boundaries must retain their authored position. Ordinary
-        // navigation keeps Aether's keyframe-snapped AV1 seek behavior.
-        await engine.seek(to: target, exact: intent == .automaticSkip)
+        // AVKit has already committed the carrier to this target. Snapping
+        // dav1d to a different keyframe would leave the picture out of sync.
+        let exact = intent == .automaticSkip || proxyOrigin == .avKit
+        await engine.seek(to: target, exact: exact)
         try Task.checkCancellation()
         guard isCurrent() else { return nil }
 

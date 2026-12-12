@@ -266,6 +266,7 @@ public final class HybridPlaybackSession:
     }
     private var completedProxyClientSeekGenerations: Set<UInt64> = []
     private var pendingProxyClientSeekGeneration: UInt64?
+    private var proxyClientRecovery = HybridProxyClientRecovery.idle
     private struct PendingServerSeekContext {
         let oldTime: Double
         let origin: HybridProxyNavigation.Origin
@@ -1911,6 +1912,7 @@ public final class HybridPlaybackSession:
             return
         }
         if newRoute != .avKitProxy {
+            proxyClientRecovery = .idle
             proxyNavigationTasks.values.forEach { $0.cancel() }
             proxyNavigationTasks.removeAll()
         }
@@ -2062,9 +2064,16 @@ public final class HybridPlaybackSession:
                 bufferedPosition: engine.bufferedPosition,
                 renderedPlaybackTime: engine.currentTime
             )
+        let renderedPlaybackTime: Double?
+        if case .playing = engine.playbackPhase, !engine.isSeeking, !engine.isClockHeld {
+            renderedPlaybackTime = engine.currentTime
+        } else {
+            renderedPlaybackTime = nil
+        }
         let material = HybridHLSProxyMaterial(
             phase: supplyPhase,
-            bufferedThrough: effectiveBufferedThrough
+            bufferedThrough: effectiveBufferedThrough,
+            renderedPlaybackTime: renderedPlaybackTime
         )
         proxyTimeline.update(material: material)
         let shouldLog: Bool
@@ -2103,6 +2112,7 @@ public final class HybridPlaybackSession:
         }
         switch event {
         case .stateChanged(let state):
+            observeProxyClientRecovery(state)
             if state.phase == .ended, endDisposition != .completed {
                 endDisposition = .completed
                 engine.pause()
@@ -2136,6 +2146,46 @@ public final class HybridPlaybackSession:
             )
             forwardProxySeekToAether(navigation)
             publishSnapshot()
+        }
+    }
+
+    /// Use the Server's existing state ticks. This is a carrier-only repair,
+    /// with no navigation, rate command or renderer seek.
+    private func observeProxyClientRecovery(_ state: HybridHLSTimelineState) {
+        let generation = state.seekGeneration
+        let player = proxyPlayer
+        let status = player.timeControlStatus
+        guard state.phase == .playing, state.rate > 0,
+              proxyNavigationTasks[generation] == nil,
+              pendingProxyClientSeekGeneration != generation,
+              !engine.isSeeking, !engine.isClockHeld,
+              avPlayer === player, status != .paused else {
+            proxyClientRecovery = .idle
+            return
+        }
+        guard proxyClientRecovery.shouldCorrect(
+            generation: generation,
+            waiting: status == .waitingToPlayAtSpecifiedRate,
+            lag: state.currentTime - player.currentTime().seconds,
+            uptime: ProcessInfo.processInfo.systemUptime
+        ) else { return }
+        proxyDiagnostics(
+            "client-correction-began", "generation=\(generation)",
+            "clientTime=\(player.currentTime().seconds)", "target=\(state.currentTime)"
+        )
+        player.seek(
+            to: CMTime(seconds: state.currentTime, preferredTimescale: 600),
+            toleranceBefore: .zero, toleranceAfter: .zero
+        ) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, !self.stopped, self.avPlayer === self.proxyPlayer,
+                      self.proxyTimeline.state.seekGeneration == generation else { return }
+                self.proxyClientRecovery.didComplete(generation: generation)
+                self.proxyDiagnostics(
+                    "client-correction-completed", "generation=\(generation)",
+                    "finished=\(finished)", "clientTime=\(self.proxyPlayer.currentTime().seconds)"
+                )
+            }
         }
     }
 
@@ -2296,6 +2346,7 @@ public final class HybridPlaybackSession:
             engine: engine,
             target: navigation.targetTime,
             intent: navigation.intent,
+            proxyOrigin: navigation.origin,
             isCurrent: {
                 !self.stopped && self.snapshot.route == .avKitProxy
                     && navigation.generation == self.proxyTimeline.state.seekGeneration

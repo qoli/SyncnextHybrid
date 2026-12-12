@@ -1,6 +1,6 @@
 # AVKit UI Proxy 時間軸模型與微調指南
 
-更新日期：2026-11-09
+更新日期：2026-12-12
 狀態：Active
 Owner：SyncnextHybrid
 
@@ -196,9 +196,10 @@ Aether 收到的第一個操作是 seek，同代落點被接受後才按當時�
 相同的 target 猜測使用者意圖。App 的 fingerprint 自動跳過傳入
 `.automaticSkip`；一般定位與歷史進度保持 `.position`。
 
-自 Aether 7.56 整合起，`.automaticSkip` 以公開 `seek(to:exact: true)` 保留
-片段邊界精度；`.position` 傳 `exact: false`，使用上游普通 seek 行為，包括軟解
-AV1 的關鍵幀落點。這項精度選擇不改變 Proxy generation／landing confirmation。
+`.automaticSkip` 和 Proxy 的 AVKit 使用者導航都以公開 `seek(to:exact: true)`
+保留目標時間。AVKit 的前後跳轉仍為 `.position`，因此在片尾停住，不會觸發自動
+完成。若允許 dav1d 吸附關鍵幀，AVKit 可能停在 34.111 秒而影像從 36 秒開始。
+程式式 `.position` 與 native route 的一般定位維持 `exact: false`。
 
 AetherEngine #164 將有限 VOD 結尾前 0.5 秒視為片尾，該位置的 `play()`
 會自行 seek 到 0。Hybrid 以相同既有容差集中判定，回歸測試直接比對 pinned
@@ -245,9 +246,11 @@ AVKit 的 transport UI 只能從它自己的 `AVPlayer`／HLS 狀態推導。Pro
 
 材料上界使用 `max(bufferedPosition, currentTime)`，與 HLS segment 共用播放
 時間軸。Blu-ray 的 `sourceTime` 可帶 600 秒 PTS 偏移，仍供字幕同步。材料覆蓋
-目前播放位置且預捲已釋放時，Proxy 可供應既有三秒窗口內的載體分片，讓
-AVPlayer 準備播放。進階資訊仍顯示實際的前置緩衝。AVPlayerItem 初始化亦使用
-同樣長度的載體啟動窗口。
+Server 播放位置且預捲已釋放時，Proxy 可供應三秒窗口內的載體分片。若 Server
+在兩次取樣之間已追上緩衝上界，則以同次取樣的 renderer 播放位置檢查是否仍有
+前向材料，並將供片窗口限制在兩個位置中較早者起算的三秒內。此條件只適用於
+正在播放、未 seek 且時鐘未被持有的 renderer。新 seek 清除先前的取樣。
+Server 的 playhead 與 rate 不受影響。進階資訊仍顯示實際的前置緩衝。
 
 AVPlayer 已持有的載體分片不會重新經過 HTTP gate。此時 Server 另接受已完成
 client seek 的落點證據：目前 generation、實際位置仍在既有的一個分片落點窗口內，
@@ -287,6 +290,24 @@ stale-generation 拒絕；供應窗口及 clock authority 不變。回歸入口�
 音訊 tap、fingerprint PCM 及停止回歸亦通過。完整 Hybrid 測試 173 項（4 項外部
 fixture 略過）、Device／Simulator 建置通過。AirPlay 未驗，不由時鐘或 PCM
 推定實際可聞輸出。原始失敗、驗收順序修正與本輪 Log／報告留在私人 artifacts。
+
+### 5.2 連續後退後的 AVPlayer 等待與校正
+
+每次後退 10 秒都會開啟新的 generation。即使雙方落點相同，AVPlayer 也可能
+在等候下一段 HLS 時停住，讓持續播放的畫面超前。驗收需要同時比較 AVPlayer
+時間與畫面時鐘，僅檢查兩端各自能前進無法發現固定偏差。
+
+Hybrid 在 Server 既有的狀態更新中觀察 client。Server 正在播放、同代兩端
+已完成定位且 renderer 未持有時鐘時，若 AVPlayer 從等待恢復播放後仍落後
+Server 超過 0.5 秒，且相隔至少 0.25 秒的取樣持續確認落後，僅將載體
+AVPlayer 定位到當下的 Server 時間一次。校正不發送 Aether seek、不新增
+generation，也不改變播放速率。校正引發的等待不能重複觸發校正，須先恢復
+同步才可處理下一次獨立等待。暫停、路由變更或新導航會清除先前的判斷。
+
+以 `client-correction-began`／`client-correction-completed` 核對同一代的
+校正。完成回呼只代表 AVPlayer 定位結果，仍須確認其後持續播放的時間差。
+單元測試入口為 `HybridProxyClientRecoveryTests`、`HybridHLSProxyPlaylistTests`
+及 `HybridSeekTransportTests`。
 
 ## 6. 已證明錯誤的方案
 
@@ -410,6 +431,12 @@ Proxy transport 不能只靠 unit test 或 AVPlayer callback 驗收。最低要�
 6. 每次 seek 後截取 AVKit UI，核對時間軸位置與 waiting indicator；
 7. 確認沒有 `pause-then-seek`，也沒有 AVKit seek 經 Server event 重複回送；
 8. 執行 `swift test`、HybridSmokePlayer tvOS build 與 Syncnext 實體裝置 build。
+
+連續後退回歸使用原生方向鍵。AV1 從 72 秒附近連退四次，VP9 從 120 秒附近
+連退五次，MPEG-2 從 120 秒附近連退四次。先記錄最後一次後退恢復播放後的
+偏差，再快進 10 秒作對照。另以五分鐘 VP9 從 180 秒附近連退十次，不再操作，
+持續觀察至少 30 秒。以 AVPlayer 與同一播放軸上的畫面時鐘比對，穩定播放時
+差距應在 0.3 秒內。分開記錄跳轉、等待及校正期間，確認未多送導航或中斷畫面。
 
 App 的 Debug case `AVKitSeekResume` 以 `--avkit-seek-resume-url=<URL>` 掛載長片
 Proxy fixture。等 `waiting-for-pause` 後按暫停，等 `waiting-for-navigation` 後用
