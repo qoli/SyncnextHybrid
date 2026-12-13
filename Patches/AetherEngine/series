@@ -9,3 +9,4 @@
 0014-probe-bitrates.patch
 0015-subtitle-timestamp-alignment.patch
 0016-stereo-surround.patch
+0017-hls-vod-surround.patch

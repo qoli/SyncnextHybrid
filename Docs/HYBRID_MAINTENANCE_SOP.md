@@ -139,6 +139,16 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
     - 時間戳獨立於封包與圖像儲存，至少保留播放位置之前 180 秒；最多取 20 個起點，
       歷史不足才從已讀取且連通的前方區域補足，不啟動或延長預讀。
     - 上游提供同等歷史樣本及可重選且只套用一次的外掛偏移 API 後退役此 Patch。
+11. `0016-stereo-surround.patch`
+    - 在既有 AudioShaping 處理立體聲 PCM 的 5.1 升混。App 掌握偏好和輸出能力；
+      上游具備同等升混、重設及限幅能力後移除。
+12. `0017-hls-vod-surround.patch`
+    - 2026-12-13 開發者決定為 `Approved minimal Patch`。原生 HLS 不提供可處理的
+      PCM，原本接管 H.264 TS 的公開選項會強制影片軟解，無法單獨處理音訊。
+    - 僅為升混使用既有有限 MPEG-TS 讀取器和播放位置重建機制，保留自動影片解碼。
+      不符合條件的清單維持原生播放，接管後重建失敗則明確報錯。
+    - 升級需重驗啟播、暫停與續播位置、選軌、字幕保留、關閉及取消。
+      上游能在不強制影片軟解下接管有限 TS 音訊並原位切換時退役。
 
 `0010-subtitle-bitmap-storage.patch` 自 7.62.1 起退役。Hybrid 使用上游 RGBA 儲存，
 並在載入前設定 0 秒字幕偏移。見第 8 節及 [#929 真機驗證](https://github.com/superuser404notfound/AetherEngine/issues/929)。

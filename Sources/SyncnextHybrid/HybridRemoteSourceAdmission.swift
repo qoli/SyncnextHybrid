@@ -592,7 +592,7 @@ struct HybridPlaybackPlan {
             autoplay: false
         )
         options.objectAudioRendering = request.objectAudioRendering
-        options.audioShaping.stereoSurround = request.stereoSurround && !options.nativeRemoteHLS
+        options.audioShaping.stereoSurround = request.stereoSurround && !options.isLive
         options.preferDualLayerDolbyVision = request.preferDualLayerDolbyVision
         options.progressiveSegmentDelivery = !options.isLive && !options.nativeRemoteHLS
         #if DEBUG

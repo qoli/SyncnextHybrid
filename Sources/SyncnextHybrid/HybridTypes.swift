@@ -95,7 +95,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
     /// Rebinds the same item without dropping its playback options or subtitles.
     public func replacingSource(
         url: URL, httpHeaders: [String: String], initialPosition: Double,
-        initialAudioTrackID: Int32? = nil
+        initialAudioTrackID: Int32? = nil, stereoSurround: Bool? = nil
     ) throws -> Self {
         var replacement = try Self(
             url: url, httpHeaders: httpHeaders,
@@ -106,7 +106,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
             preferredSubtitleLanguages: preferredSubtitleLanguages,
             preferredForwardBufferDuration: preferredForwardBufferDuration,
             objectAudioRendering: objectAudioRendering,
-            stereoSurround: stereoSurround,
+            stereoSurround: stereoSurround ?? self.stereoSurround,
             preferDualLayerDolbyVision: preferDualLayerDolbyVision,
             initialAudioTrackID: initialAudioTrackID ?? self.initialAudioTrackID
         )

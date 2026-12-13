@@ -1,0 +1,308 @@
+diff --git a/Sources/AetherEngine/AetherEngine.swift b/Sources/AetherEngine/AetherEngine.swift
+--- a/Sources/AetherEngine/AetherEngine.swift
++++ b/Sources/AetherEngine/AetherEngine.swift
+@@ -4951,16 +4951,20 @@
+         guard !options.isLive else { return .notTaken }
+         // The gap a timeline origin needs lives in the relay's playlists, which only the bypass has.
+         guard options.effectiveTimelineOrigin == nil else { return .notTaken }
+-        let acceptance: HLSVODIngestReader.Acceptance =
+-            options.preferredDecodePath == .software ? .anyMPEGTS : .hevcInMPEGTS
++        let acceptance: HLSVODIngestReader.Acceptance = options.audioShaping.stereoSurround
++            ? .stereoSurround : (options.preferredDecodePath == .software ? .anyMPEGTS : .hevcInMPEGTS)
+         guard let reader = try await HLSVODIngestReader.makeIfMPEGTS(
+             playlistURL: playlistURL,
+             httpHeaders: options.httpHeaders,
+             persistentHTTP1: options.heldSourceConnection,
+             accepting: acceptance,
++            surroundAudioOrdinal: options.preferredAudioLanguages.isEmpty ? 0 : nil,
+             diagnosticContext: options.sourceDiagnosticsContext
+         ) else { return .notTaken }
+-        try checkLoadCurrent(generation)
++        guard generation == loadGeneration, !Task.isCancelled else {
++            reader.close()
++            throw CancellationError()
++        }
+         EngineLog.emit(
+             acceptance == .anyMPEGTS
+                 ? "[AetherEngine] AE#990: finite MPEG-TS HLS with preferredDecodePath=.software; routing "
+@@ -4970,6 +4974,7 @@
+         )
+         var remuxOptions = options
+         remuxOptions.nativeRemoteHLS = false
++        if acceptance == .stereoSurround { remuxOptions.progressiveSegmentDelivery = true }
+         // #361: the user asked for one thing and is still waiting for it; this reroute is the engine
+         // changing its mind about how to serve it, not a second startup.
+         continueStartupAcrossReroute()
+@@ -5311,7 +5316,9 @@
+         if options.nativeRemoteHLS {
+             // AE#990: a finite MPEG-TS playlist the session is to decode in software moves onto the
+             // seekable ingest, which is also where the AE#561 escalation of a refused mount lands.
+-            if options.preferredDecodePath == .software, case .url(let playlistURL) = source,
++            // A muxed VOD can use the bridge for PCM without forcing software video.
++            if options.preferredDecodePath == .software || options.audioShaping.stereoSurround,
++               case .url(let playlistURL) = source,
+                case .taken(let probe) = try await rerouteOntoMPEGTSIngest(
+                    playlistURL: playlistURL,
+                    options: options,
+@@ -5774,9 +5781,12 @@
+         // On probe failure (probedAudioTracks empty) the override can't be validated, so honor it
+         // verbatim and let the reopened session re-validate it: an explicit audioSourceStreamIndex
+         // still wins (the contract), matching pre-#72 behavior where the raw override was passed through.
++        // A native HLS item numbers its audible streams in item order. FFmpeg's
++        // best-stream heuristic can otherwise silently promote the 5.1 alternate.
++        let muxedAudio = (customReader as? HLSVODIngestReader)?.surroundAudioIndex(in: probedAudioTracks)
+         let selectedAudio = Self.selectAudioIndex(
+             tracks: probedAudioTracks,
+-            override: audioSourceStreamIndex,
++            override: audioSourceStreamIndex ?? muxedAudio,
+             preferredLanguages: options.preferredAudioLanguages,
+             // Only where the spatial bridge can run: a VOD video session on an OS with the APAC encoder,
+             // on the loopback route or on the software host (which renders TrueHD Atmos and DTS:X as
+@@ -7045,6 +7055,39 @@
+     /// Tear down and reload from the current position. Call after background return; tvOS invalidates
+     /// AVIO connections and VT sessions on suspension.
+     public func reloadAtCurrentPosition() async throws {
++        try await reloadAtCurrentPosition(surroundSource: nil)
++    }
++
++    /// Qualify a finite muxed TS while the original item is still playing.
++    /// A negative verdict leaves AVPlayer and its rendition selections intact.
++    public func switchHLSVODSurround(_ enabled: Bool) async throws -> Bool {
++        guard !isLive, loadedOptions.effectiveTimelineOrigin == nil else { return false }
++        let replacement: MediaSource
++        if enabled {
++            guard videoRoute == .remoteBypass, let url = loadedURL else { return false }
++            let generation = loadGeneration
++            guard let reader = try await HLSVODIngestReader.makeIfMPEGTS(
++                playlistURL: url, httpHeaders: loadedOptions.httpHeaders,
++                persistentHTTP1: loadedOptions.heldSourceConnection, accepting: .stereoSurround,
++                surroundAudioOrdinal: audioTracks.firstIndex { $0.id == activeAudioTrackIndex },
++                diagnosticContext: loadedOptions.sourceDiagnosticsContext
++            ) else { return false }
++            guard generation == loadGeneration, !Task.isCancelled else {
++                reader.close()
++                throw CancellationError()
++            }
++            replacement = .custom(reader, formatHint: "mpegts")
++        } else {
++            guard let reader = customReader as? HLSVODIngestReader else { return false }
++            replacement = .url(reader.budgetOriginURL)
++        }
++        let rate = desiredRate
++        try await reloadAtCurrentPosition(surroundSource: replacement)
++        if let rate { setRate(rate) }
++        return true
++    }
++
++    private func reloadAtCurrentPosition(surroundSource: MediaSource?) async throws {
+         // AE#560: a reload re-opens the source, which can come back with different codecs or a
+         // different program, so the recording ends as a source reset rather than as a session end.
+         // stopInternal's own call further down is then a no-op.
+@@ -7060,7 +7103,7 @@
+         // A torn-down session (#357 background teardown) has no transport left to read and its
+         // resume is the host's call, so that path keeps replaying the mount flag exactly as before.
+         if !resumesTornDownSession { setLoadedAutoplay(sessionRebuildResumesPlaying) }
+-        if isCustomSource {
++        if isCustomSource, surroundSource == nil {
+             // Rebuild on retained reader (seekable only); no URL to reopen.
+             //
+             // AE#526: a refusal, said out loud. This used to return silently, and a host cannot tell
+@@ -7148,9 +7191,21 @@
+         // #853: the rebuilt session keeps the inverse telecine decision (and with it the display rate)
+         // instead of sampling again.
+         options.inverseTelecineCarryover = selection.inverseTelecine
+-        try await load(url: urlForLiveReopen(of: url, site: "reload at current position"),
+-                       startPosition: resume, options: options,
+-                       audioSourceStreamIndex: audioToRestore.map { Int32($0) }, discTitleID: titleID)
++        if let surroundSource {
++            // AVFoundation track IDs and TS stream indices are unrelated.
++            if case .custom = surroundSource {
++                options.nativeRemoteHLS = false
++            } else {
++                options.nativeRemoteHLS = true
++            }
++            options.audioShaping.stereoSurround = !options.nativeRemoteHLS
++            options.progressiveSegmentDelivery = !options.nativeRemoteHLS
++            try await load(source: surroundSource, startPosition: resume, options: options)
++        } else {
++            try await load(url: urlForLiveReopen(of: url, site: "reload at current position"),
++                           startPosition: resume, options: options,
++                           audioSourceStreamIndex: audioToRestore.map { Int32($0) }, discTitleID: titleID)
++        }
+         // AE#711 follow-up: `load` autostarts from the flag it was handed; a play/pause that arrived
+         // while it ran is the newer word.
+         if let intent = transportIntentUnderReconstruction, intent != options.autoplay {
+@@ -9618,6 +9673,10 @@
+             customReader = nil
+             customFormatHint = nil
+             customSourceIsSeekable = false
++        } else if let vod = customReader as? HLSVODIngestReader, let next = vod.reopenedForSurround() {
++            // The outgoing demuxer cancels its cursor. A track rebuild must open at byte zero.
++            vod.close()
++            customReader = next
+         }
+ 
+         if resetDisplayCriteria {
+diff --git a/Sources/AetherEngine/IO/HLSIngest/HLSVODIngestReader.swift b/Sources/AetherEngine/IO/HLSIngest/HLSVODIngestReader.swift
+--- a/Sources/AetherEngine/IO/HLSIngest/HLSVODIngestReader.swift
++++ b/Sources/AetherEngine/IO/HLSIngest/HLSVODIngestReader.swift
+@@ -98,11 +98,13 @@
+         case hevcInMPEGTS
+         /// AE#990: any MPEG-TS, for a session that decodes in software and so never wants AVPlayer.
+         case anyMPEGTS
++        /// A finite muxed TS whose audio must pass through the PCM bridge.
++        case stereoSurround
+ 
+         func accepts(_ verdict: MPEGTransportStreamCodecProbe.Verdict) -> Bool {
+             switch verdict {
+             case .hevcInMPEGTS: return true
+-            case .transportStreamWithoutHEVC: return self == .anyMPEGTS
++            case .transportStreamWithoutHEVC: return self != .hevcInMPEGTS
+             case .otherCarriage, .inconclusive: return false
+             }
+         }
+@@ -131,6 +133,7 @@
+         session: URLSession? = nil,
+         persistentHTTP1: Bool = false,
+         accepting acceptance: Acceptance,
++        surroundAudioOrdinal: Int? = nil,
+         diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context
+     ) async throws -> HLSVODIngestReader? {
+         let reader = HLSVODIngestReader(
+@@ -145,7 +148,7 @@
+             if !accepted { reader.close() }
+         }
+         do {
+-            let media = try await reader.resolveMedia()
++            let media = try await reader.resolveMedia(forSurround: acceptance == .stereoSurround)
+             guard let first = media.segments.first,
+                   first.crypt == nil,
+                   let segmentURL = HLSPlaylistParser.resolve(
+@@ -160,6 +163,10 @@
+             }
+             reader.condition.withLock {
+                 reader.resolved = media
++                if acceptance == .stereoSurround {
++                    reader.isSurroundSource = true
++                    reader.surroundAudioOrdinal = surroundAudioOrdinal
++                }
+             }
+             accepted = true
+             return reader
+@@ -173,6 +180,26 @@
+             )
+             return nil
+         }
++    }
++
++    private var surroundAudioOrdinal: Int?
++    private var isSurroundSource = false
++
++    /// Reuse the immutable playlist, never the consumed FIFO or the retiring demuxer's cancellation.
++    func reopenedForSurround() -> HLSVODIngestReader? {
++        guard let media = condition.withLock({ isSurroundSource && !closed ? resolved : nil }) else { return nil }
++        let next = HLSVODIngestReader(
++            playlistURL: playlistURL, httpHeaders: httpHeaders, session: ownsSession ? nil : session,
++            persistentHTTP1: transport != nil, diagnosticContext: diagnosticContext)
++        next.resolved = media
++        next.isSurroundSource = true
++        return next
++    }
++
++    func surroundAudioIndex(in tracks: [TrackInfo]) -> Int32? {
++        guard let ordinal = condition.withLock({ surroundAudioOrdinal }),
++              tracks.indices.contains(ordinal) else { return nil }
++        return Int32(exactly: tracks[ordinal].id)
+     }
+ 
+     var mediaDuration: Double {
+@@ -760,7 +787,7 @@
+         EngineLog.emit("[HLSVODIngest] terminal: \(EngineLog.summary(of: error))", category: .engine)
+     }
+ 
+-    private func resolveMedia() async throws -> ResolvedMedia {
++    private func resolveMedia(forSurround: Bool = false) async throws -> ResolvedMedia {
+         let (root, rootURL) = try await fetchPlaylist(playlistURL)
+         let media: HLSMediaPlaylist
+         let mediaURL: URL
+@@ -771,6 +798,7 @@
+         case .master(let master):
+             guard let best = master.variants.max(by: { $0.bandwidth < $1.bandwidth }),
+                   best.audioGroupID == nil,
++                  !forSurround || best.subtitleGroupID == nil,
+                   let url = HLSPlaylistParser.resolve(uri: best.uri, against: rootURL) else {
+                 throw HLSIngestError.demuxedAudioNotSupported
+             }
+diff --git a/Tests/AetherEngineTests/Issue268HLSVODIngestTests.swift b/Tests/AetherEngineTests/Issue268HLSVODIngestTests.swift
+--- a/Tests/AetherEngineTests/Issue268HLSVODIngestTests.swift
++++ b/Tests/AetherEngineTests/Issue268HLSVODIngestTests.swift
+@@ -267,6 +267,43 @@
+ 
+     // MARK: - AE#990: any MPEG-TS for a session that decodes in software
+ 
++    func testSurroundAcceptsMuxedAVCAndRejectsExternalRenditions() async throws {
++        let root = try XCTUnwrap(URL(string: "https://vod.test/master.m3u8"))
++        let media = try XCTUnwrap(URL(string: "https://vod.test/h264.m3u8"))
++        Issue268URLProtocol.bodyByURL[media.absoluteString] = mediaPlaylist("h264.ts")
++        Issue268URLProtocol.bodyByURL["https://vod.test/h264.ts"] = transportStream(streamType: 0x1B)
++        let session = makeSession()
++        for group in ["", ",AUDIO=\"alt\"", ",SUBTITLES=\"subs\""] {
++            Issue268URLProtocol.bodyByURL[root.absoluteString] = Data("""
++            #EXTM3U
++            #EXT-X-STREAM-INF:BANDWIDTH=1200000\(group)
++            h264.m3u8
++            """.utf8)
++            let reader = try await HLSVODIngestReader.makeIfMPEGTS(
++                playlistURL: root, httpHeaders: [:], session: session, accepting: .stereoSurround,
++                surroundAudioOrdinal: 0)
++            defer { reader?.close() }
++            XCTAssertEqual(reader != nil, group.isEmpty)
++            if group.isEmpty {
++                let tracks = [
++                    TrackInfo(id: 2, name: "First", codec: "aac", language: nil, channels: 2, isDefault: false),
++                    TrackInfo(id: 5, name: "Alternate", codec: "aac", language: nil, channels: 6, isDefault: false)
++                ]
++                XCTAssertEqual(reader?.surroundAudioIndex(in: tracks), 2)
++                XCTAssertNil(reader?.surroundAudioIndex(in: []))
++                XCTAssertEqual(reader?.mediaDuration, 6)
++                XCTAssertEqual(reader?.seek(to: 3), true)
++                reader?.cancel()
++                let reopened = try XCTUnwrap(reader?.reopenedForSurround())
++                defer { reopened.close() }
++                reader?.close()
++                XCTAssertEqual(reopened.mediaDuration, 6)
++                XCTAssertTrue(reopened.seek(to: 0))
++                XCTAssertNil(reader?.reopenedForSurround())
++            }
++        }
++    }
++
+     func testSoftwareSessionTakesTheIngestForH264MPEGTS() async throws {
+         let root = try XCTUnwrap(URL(string: "https://vod.test/h264-sw.m3u8"))
+         Issue268URLProtocol.bodyByURL[root.absoluteString] = mediaPlaylist("h264-sw.ts")
+@@ -312,10 +349,12 @@
+ 
+         let session = makeSession()
+         for url in [fmp4, live, aes] {
+-            let reader = try await HLSVODIngestReader.makeIfMPEGTS(
+-                playlistURL: url, httpHeaders: [:], session: session, accepting: .anyMPEGTS)
+-            XCTAssertNil(reader, url.lastPathComponent)
+-            reader?.close()
++            for mode in [HLSVODIngestReader.Acceptance.anyMPEGTS, .stereoSurround] {
++                let reader = try await HLSVODIngestReader.makeIfMPEGTS(
++                    playlistURL: url, httpHeaders: [:], session: session, accepting: mode)
++                XCTAssertNil(reader, url.lastPathComponent)
++                reader?.close()
++            }
+         }
+     }
+ 
+@@ -325,7 +364,7 @@
+                        "AE#268 keeps H.264 in MPEG-TS on AVPlayer")
+         XCTAssertTrue(HLSVODIngestReader.Acceptance.anyMPEGTS.accepts(.hevcInMPEGTS))
+         XCTAssertTrue(HLSVODIngestReader.Acceptance.anyMPEGTS.accepts(.transportStreamWithoutHEVC))
+-        for acceptance in [HLSVODIngestReader.Acceptance.hevcInMPEGTS, .anyMPEGTS] {
++        for acceptance in [HLSVODIngestReader.Acceptance.hevcInMPEGTS, .anyMPEGTS, .stereoSurround] {
+             XCTAssertFalse(acceptance.accepts(.otherCarriage))
+             XCTAssertFalse(acceptance.accepts(.inconclusive), "an absence of evidence never reroutes")
+         }

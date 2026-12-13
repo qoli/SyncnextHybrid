@@ -203,6 +203,8 @@ public final class HybridPlaybackSession:
     private let proxyContext: ProxyContext?
     private let forceAVKitProxy: Bool
     private let sourceAdmission: HybridRemoteSourceAdmission
+    private var hlsSurroundTask: Task<Void, Never>?
+    public private(set) var stereoSurroundRequested = false
     /// Aether publishes its native audio player through the active Now Playing
     /// session; currentAVPlayer is reserved for its native video host.
     private static func presentationPlayer(for engine: AetherEngine) -> AVPlayer? {
@@ -396,6 +398,7 @@ public final class HybridPlaybackSession:
                 httpHeaders: request.httpHeaders
             )
         sourceAdmission = admission
+        stereoSurroundRequested = request.stereoSurround
         startupDiagnostics.mark("admission-completed")
         forceAVKitProxy = admission.requiresAetherHLSVODRemux
         let originalPlan = HybridPlaybackPlan.make(
@@ -430,6 +433,7 @@ public final class HybridPlaybackSession:
                 + "originalSourceID="
                 + HybridPlaybackPlan.sourceID(request.url) + " "
                 + "\(plan.diagnosticFields) "
+                + "surroundRequested=\(request.stereoSurround) "
                 + "nativeRemoteHLS=\(plan.options.nativeRemoteHLS) "
                 + "heldSourceConnection=\(plan.options.heldSourceConnection) "
                 + "progressiveSegmentDelivery=\(plan.options.progressiveSegmentDelivery) "
@@ -1023,7 +1027,7 @@ public final class HybridPlaybackSession:
             throw HybridPlaybackAudioTapError.liveTimelineUnsupported
         }
         let generation = audioTapSourceGeneration
-        if sourceAdmission.isConfirmedHLS, !sourceAdmission.requiresAetherHLSVODRemux {
+        if sourceAdmission.isConfirmedHLS, engine.videoRoute == .remoteBypass {
             guard let item = engine.currentAVPlayer?.currentItem else {
                 throw HybridPlaybackAudioTapError.sourceUnavailable
             }
@@ -1088,8 +1092,20 @@ public final class HybridPlaybackSession:
         return source.count == 2 && !source.objectAudio
     }
 
+    public var surroundVideoRoute: String { engine.videoRoute.rawValue }
+
     public func setStereoSurround(_ enabled: Bool) {
-        guard !stopped, engine.videoRoute != .remoteBypass else { return }
+        guard !stopped, enabled != stereoSurroundRequested else { return }
+        stereoSurroundRequested = enabled
+        if sourceAdmission.isConfirmedHLS && !sourceAdmission.requiresAetherHLSVODRemux {
+            guard !sourceAdmission.isLiveHLS else { return }
+            // An in-flight reload owns the player until it finishes. Coalesce changes
+            // instead of starting another load against its transient zero clock.
+            guard hlsSurroundTask == nil else { return }
+            hlsSurroundTask = Task { [weak self] in await self?.updateHLSVODSurround() }
+            return
+        }
+        guard engine.videoRoute != .remoteBypass else { return }
         var shaping = engine.audioShaping
         guard shaping.stereoSurround != enabled else { return }
         shaping.stereoSurround = enabled
@@ -1097,6 +1113,37 @@ public final class HybridPlaybackSession:
             "SYNCNEXT_HYBRID_SURROUND session=\(diagnosticsID) requested=\(enabled) route=\(engine.videoRoute.rawValue)"
         )
         engine.setAudioShaping(shaping)
+    }
+
+    private func updateHLSVODSurround() async {
+        defer { hlsSurroundTask = nil }
+        while !stopped && !Task.isCancelled {
+            let target = stereoSurroundRequested
+            guard target == (engine.videoRoute == .remoteBypass) else { return }
+            let before = engine.currentTime
+            let prefix = "SYNCNEXT_HYBRID_SURROUND session=\(diagnosticsID) requested=\(target)"
+            HybridDiagnosticEmitter.emit("\(prefix) event=switch-start route=\(surroundVideoRoute) time=\(before)")
+            do {
+                let changed = try await engine.switchHLSVODSurround(target)
+                guard !stopped, !Task.isCancelled else { return }
+                guard changed else {
+                    HybridDiagnosticEmitter.emit("\(prefix) event=unsupported route=\(surroundVideoRoute)")
+                    return
+                }
+                applyAetherPlayer(engineAVPlayer)
+                applyAetherMaterial()
+                refreshMenusAndSnapshot()
+                HybridDiagnosticEmitter.emit("\(prefix) event=switched route=\(surroundVideoRoute) time=\(engine.currentTime)")
+                if target == stereoSurroundRequested { return }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !stopped else { return }
+                HybridDiagnosticEmitter.emit("\(prefix) event=failed code=\((error as NSError).code)")
+                publishPlaybackFailure(.sourceLoadFailed("HLS 音效切換失敗"))
+                return
+            }
+        }
     }
 
     private var sourcePresentationTime: Double {
@@ -1574,6 +1621,8 @@ public final class HybridPlaybackSession:
             return
         }
         stopped = true
+        hlsSurroundTask?.cancel()
+        hlsSurroundTask = nil
         cancelFingerprintOperations(reason: "session-stopped")
         startupDiagnostics.stop()
         logMediaSessionStop(event: "stop.begin")
@@ -2603,7 +2652,7 @@ public final class HybridPlaybackSession:
     }
 
     private func nativeHLSAudioSelection() async throws -> HybridRemoteHLSAudioSelection {
-        if sourceAdmission.requiresAetherHLSVODRemux {
+        if engine.videoRoute != .remoteBypass {
             guard let ordinal = engine.audioTracks.firstIndex(where: { $0.id == engine.activeAudioTrackIndex }) else {
                 throw HybridFingerprintAudioError.audioTrackUnavailable
             }
