@@ -1,7 +1,8 @@
 diff --git a/Sources/AetherEngine/AetherEngine+AudioTap.swift b/Sources/AetherEngine/AetherEngine+AudioTap.swift
+index 734090e6..68d31269 100644
 --- a/Sources/AetherEngine/AetherEngine+AudioTap.swift
 +++ b/Sources/AetherEngine/AetherEngine+AudioTap.swift
-@@ -25,12 +25,15 @@
+@@ -26,12 +26,15 @@ extension AetherEngine {
      /// rejects outright (`SFSpeechErrorDomain Code=17`, the reason the filter exists). A stream
      /// that ends is a boundary a host can act on; a stitched one is not.
      ///
@@ -18,7 +19,7 @@ diff --git a/Sources/AetherEngine/AetherEngine+AudioTap.swift b/Sources/AetherEn
          removeAudioTap()
          let controller = AudioTapController()
          audioTapController = controller
-@@ -43,25 +46,25 @@
+@@ -44,13 +47,13 @@ extension AetherEngine {
              hasLoadedURL: loadedURL != nil)
          switch kind {
          case .loopback:
@@ -31,9 +32,11 @@ diff --git a/Sources/AetherEngine/AetherEngine+AudioTap.swift b/Sources/AetherEn
          case .remoteHLS:
 -            stream = controller.makeStream { onStop in
 +            stream = controller.makeStream(lossless: lossless) { onStop in
-                 guard let reader = makeRemoteHLSTapReader(controller: controller, channels: channels) else { return }
+                 guard let (reader, cleanup) = makeRemoteHLSTapReader(controller: controller, channels: channels) else { return }
                  reader.start()
-                 onStop { reader.stop() }
+                 onStop {
+@@ -59,13 +62,13 @@ extension AetherEngine {
+                 }
              }
          case .software:
 -            stream = controller.makeStream { onStop in
@@ -49,9 +52,10 @@ diff --git a/Sources/AetherEngine/AetherEngine+AudioTap.swift b/Sources/AetherEn
          // No session / no audio track / backend .none: nothing will ever yield, finish now.
          if !controller.hasDeliverySource { controller.teardown() }
 diff --git a/Sources/AetherEngine/Audio/Tap/AudioTapController.swift b/Sources/AetherEngine/Audio/Tap/AudioTapController.swift
+index 2f5ef1c0..3ac89977 100644
 --- a/Sources/AetherEngine/Audio/Tap/AudioTapController.swift
 +++ b/Sources/AetherEngine/Audio/Tap/AudioTapController.swift
-@@ -25,9 +25,9 @@
+@@ -25,9 +25,9 @@ final class AudioTapController {
  
      /// Build the stream and let the caller start its delivery source. `startReader` runs
      /// synchronously; it registers a stop closure via its callback.
@@ -64,9 +68,10 @@ diff --git a/Sources/AetherEngine/Audio/Tap/AudioTapController.swift b/Sources/A
          filter = AudioTapMonotonicFilter(downstream: { buf in
              if case .dropped = cont.yield(buf) { return false }
 diff --git a/Tests/AetherEngineTests/AudioTapControllerTests.swift b/Tests/AetherEngineTests/AudioTapControllerTests.swift
+index 238d55a4..de3f717a 100644
 --- a/Tests/AetherEngineTests/AudioTapControllerTests.swift
 +++ b/Tests/AetherEngineTests/AudioTapControllerTests.swift
-@@ -8,10 +8,10 @@
+@@ -8,10 +8,10 @@ import AVFAudio
  @MainActor
  final class AudioTapControllerTests: XCTestCase {
  
@@ -79,7 +84,7 @@ diff --git a/Tests/AetherEngineTests/AudioTapControllerTests.swift b/Tests/Aethe
      }
  
      func testYieldReachesConsumerAndTeardownFinishes() async {
-@@ -76,4 +76,21 @@
+@@ -76,4 +76,21 @@ final class AudioTapControllerTests: XCTestCase {
          _ = controller.makeStream(startReader: { _ in })
          XCTAssertFalse(controller.hasDeliverySource)
      }

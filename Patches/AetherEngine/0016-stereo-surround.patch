@@ -19,10 +19,10 @@ index f68838df..f3ef678c 100644
          // so there is nothing to rebuild for. The value is stored for the next cap that needs it.
          guard next.isActive || previous.isActive else {
 diff --git a/Sources/AetherEngine/AetherEngine+Loading.swift b/Sources/AetherEngine/AetherEngine+Loading.swift
-index 2ce92223..0f332039 100644
+index 3207e2f3..73e7a585 100644
 --- a/Sources/AetherEngine/AetherEngine+Loading.swift
 +++ b/Sources/AetherEngine/AetherEngine+Loading.swift
-@@ -2079,6 +2079,11 @@ extension AetherEngine {
+@@ -2303,6 +2303,11 @@ extension AetherEngine {
      func ownSourceChannels(audioSourceStreamIndex: Int32? = nil) -> Int? {
          let lookupIndex = audioSourceStreamIndex.flatMap { Int(exactly: $0) } ?? activeAudioTrackIndex
          if let index = lookupIndex, let track = audioTracks.first(where: { $0.id == index }), track.channels > 0 {
@@ -35,10 +35,10 @@ index 2ce92223..0f332039 100644
          }
          return nil
 diff --git a/Sources/AetherEngine/Audio/AudioBridge.swift b/Sources/AetherEngine/Audio/AudioBridge.swift
-index 323eefbe..1a6ef48b 100644
+index e29d08f1..60028969 100644
 --- a/Sources/AetherEngine/Audio/AudioBridge.swift
 +++ b/Sources/AetherEngine/Audio/AudioBridge.swift
-@@ -153,6 +153,7 @@ final class AudioBridge: @unchecked Sendable {
+@@ -159,6 +159,7 @@ final class AudioBridge: @unchecked Sendable {
          case codecparAllocFailed
          case resamplerAllocFailed(code: Int32)
          case resamplerInitFailed(code: Int32)
@@ -46,7 +46,7 @@ index 323eefbe..1a6ef48b 100644
          case sendPacketFailed(code: Int32)
          case sendFrameFailed(code: Int32)
  
-@@ -169,6 +170,7 @@ final class AudioBridge: @unchecked Sendable {
+@@ -175,6 +176,7 @@ final class AudioBridge: @unchecked Sendable {
              case .encoderOpenFailed(let c):      return "AudioBridge: encoder open failed (\(c))"
              case .codecparAllocFailed:           return "AudioBridge: avcodec_parameters_alloc failed"
              case .resamplerAllocFailed(let c):   return "AudioBridge: swr_alloc_set_opts2 returned \(c)"
@@ -54,7 +54,7 @@ index 323eefbe..1a6ef48b 100644
              case .resamplerInitFailed(let c):    return "AudioBridge: swr_init returned \(c)"
              case .sendPacketFailed(let c):       return "AudioBridge: avcodec_send_packet (decoder) returned \(c)"
              case .sendFrameFailed(let c):        return "AudioBridge: avcodec_send_frame (encoder) returned \(c)"
-@@ -293,6 +295,7 @@ final class AudioBridge: @unchecked Sendable {
+@@ -373,6 +375,7 @@ final class AudioBridge: @unchecked Sendable {
          self.srcTimeBase = srcTimeBase
          self.mode = mode
          // Binaural alone leaves a mono or stereo source as it is (no stage, no limiter).
@@ -62,7 +62,7 @@ index 323eefbe..1a6ef48b 100644
          self.shaping = shaping.isActive(forSourceChannels: srcCodecpar.pointee.ch_layout.nb_channels)
              ? shaping.clamped : AudioShaping()
  
-@@ -536,6 +539,10 @@ final class AudioBridge: @unchecked Sendable {
+@@ -645,6 +648,10 @@ final class AudioBridge: @unchecked Sendable {
              shapingStage = stage
              if !stage.configure(sampleRate: sampleRate, outputLayout: &enc.pointee.ch_layout,
                                  sourceLayout: &inLayout, emit: nil) {
@@ -74,10 +74,10 @@ index 323eefbe..1a6ef48b 100644
                                 category: .session)
              }
 diff --git a/Sources/AetherEngine/Audio/AudioDecoder.swift b/Sources/AetherEngine/Audio/AudioDecoder.swift
-index 0ead8c88..7e2bf8b3 100644
+index fbd54a33..a74fa508 100644
 --- a/Sources/AetherEngine/Audio/AudioDecoder.swift
 +++ b/Sources/AetherEngine/Audio/AudioDecoder.swift
-@@ -265,6 +265,10 @@ final class AudioDecoder: @unchecked Sendable {
+@@ -257,6 +257,10 @@ final class AudioDecoder: @unchecked Sendable {
              let hasGraph = stage.configure(sampleRate: sampleRate, outputLayout: &outLayout, sourceLayout: &inLayout) {
                  planes, count, pts in self.appendShaped(planes, count: count, pts: pts)
              }
@@ -89,7 +89,7 @@ index 0ead8c88..7e2bf8b3 100644
              if !hadGraph || !hasGraph {
                  EngineLog.emit("[AudioDecoder] AE#923 shaping \(shaping.summary): "
 diff --git a/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift b/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift
-index d6aa91ed..685744b0 100644
+index 34b1367f..8a69b7ea 100644
 --- a/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift
 +++ b/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift
 @@ -1,4 +1,6 @@
@@ -158,11 +158,11 @@ index d6aa91ed..685744b0 100644
          guard isActive else { return false }
          return !(isBinauralOnly && sourceChannels > 0 && sourceChannels <= 2)
      }
-@@ -172,9 +184,25 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
-         return !rest.isActive
+@@ -181,10 +193,26 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+         return isActive && !c.binaural && (c.maxChannels ?? 8) >= 8
      }
  
--    /// The channel count a source of `sourceChannels` is shaped into. Never above the source.
+-    /// The channel count a source of `sourceChannels` is shaped into. Never above the source. A cap of 8
 +    /// Decide before picking copy, object rendering or PCM. Two channels can also be 1.1.
 +    func forStream(_ parameters: UnsafePointer<AVCodecParameters>) -> AudioShaping {
 +        guard stereoSurround else { return self }
@@ -178,14 +178,15 @@ index d6aa91ed..685744b0 100644
 +        return result
 +    }
 +
-+    /// The channel count a source of `sourceChannels` is shaped into.
++    /// The channel count a source of `sourceChannels` is shaped into. Stereo surround expands an eligible pair to six. A cap of 8
+     /// is no cap, as in `isActive`: it never folds a 7.1.4 or 9.1.6 bed.
      func outputChannels(forSource sourceChannels: Int32) -> Int32 {
          let c = clamped
 +        if c.stereoSurround && sourceChannels == 2 { return 6 }
-         let capped = c.maxChannels.map { min(sourceChannels, Int32($0)) } ?? sourceChannels
+         let capped = c.maxChannels.flatMap { $0 < 8 ? min(sourceChannels, Int32($0)) : nil } ?? sourceChannels
          return c.binaural && capped > 2 ? 2 : capped
      }
-@@ -202,6 +230,7 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+@@ -212,6 +240,7 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
          }
          if let t = c.loudnessTargetLUFS { parts.append(String(format: "loudness %.0f LUFS", t)) }
          if let l = c.lfeMixDB { parts.append(String(format: "LFE %+.1f dB", l)) }
@@ -257,163 +258,6 @@ index d19f5851..b79229f8 100644
          renderer?.reset()
 +        if upmixer != nil { upmixer = StereoSurroundUpmixer(sampleRate: sampleRate) }
      }
- }
-diff --git a/Sources/AetherEngine/Native/SoftwarePlaybackHost+AudioProducer.swift b/Sources/AetherEngine/Native/SoftwarePlaybackHost+AudioProducer.swift
-index 0e2aba44..549a9c30 100644
---- a/Sources/AetherEngine/Native/SoftwarePlaybackHost+AudioProducer.swift
-+++ b/Sources/AetherEngine/Native/SoftwarePlaybackHost+AudioProducer.swift
-@@ -23,6 +23,7 @@ extension SoftwarePlaybackHost {
-             EngineLog.emit("[SWHost] audio: DTS:X rendering is off for this load (rendersDTSXObjectAudio false)",
-                            category: .swPlayback)
-         }
-+        let audioShaping = self.audioShaping.forStream(par)
-         let shapes = audioShaping.isActive(forSourceChannels: par.pointee.ch_layout.nb_channels)
-         func pcm() throws -> (producer: any SoftwareAudioProducing, route: SoftwareAtmosRoute) {
-             let decoder = AudioDecoder()
-diff --git a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
-index 6491a8e2..f63e974e 100644
---- a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
-+++ b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
-@@ -605,7 +605,7 @@ final class SoftwarePlaybackHost {
-         audioTimeBaseSeconds = timeBaseSeconds
-         audioRoute = made.route
-         audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator
--        audioShapingApplied = audioShaping.isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
-+        audioShapingApplied = audioShaping.forStream(stream.pointee.codecpar).isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
-             && made.route.carriesShaping
-         selection.replace(streamIndex: index, decoder: made.producer, timeBaseSeconds: timeBaseSeconds)
-         outgoing?.close()
-@@ -1708,7 +1708,7 @@ final class SoftwarePlaybackHost {
-                 // A stop() can land on the suspension above, as on the ones below.
-                 guard !stopRequested else { made.producer.close(); return }
-                 self.audioDecoder = made.producer
--                self.audioShapingApplied = audioShaping.isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
-+                self.audioShapingApplied = audioShaping.forStream(acp).isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
-                     && made.route.carriesShaping
-                 self.audioRoute = made.route
-                 self.audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator
-diff --git a/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift b/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift
-index 54043de1..1535b8fb 100644
---- a/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift
-+++ b/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift
-@@ -230,6 +230,7 @@ extension HLSVideoEngine {
-         }
-         let forcedDrop = forcedForTesting || knownUndecodable
-         // AE#923: shaping needs PCM, so it takes the session past stream copy and object rendering.
-+        let audioShaping = sourceAudioStream.map { self.audioShaping.forStream($0.pointee.codecpar) } ?? self.audioShaping
-         let shapes = audioShaping.isActive(
-             forSourceChannels: sourceAudioStream?.pointee.codecpar.pointee.ch_layout.nb_channels ?? 0)
-         audioShapingApplied = false
-diff --git a/Tests/AetherEngineTests/AudioShapingTests.swift b/Tests/AetherEngineTests/AudioShapingTests.swift
-index 2e867652..78d7672c 100644
---- a/Tests/AetherEngineTests/AudioShapingTests.swift
-+++ b/Tests/AetherEngineTests/AudioShapingTests.swift
-@@ -574,4 +574,106 @@ struct AudioShapingTests {
-             #expect(total == 96_000, "\(total) samples out for 96000 in")
-         }
-     }
-+
-+    @Test("surround only expands stereo and respects headphones and caps")
-+    func surroundGate() throws {
-+        let s = AudioShaping(stereoSurround: true)
-+        for width: Int32 in [0, 1, 2, 6, 8] {
-+            #expect(s.isActive(forSourceChannels: width) == (width == 2))
-+            #expect(s.outputChannels(forSource: width) == (width == 2 ? 6 : width))
-+        }
-+        #expect(AudioShaping(maxChannels: 2, stereoSurround: true).outputChannels(forSource: 2) == 2)
-+        #expect(AudioShaping(binaural: true, stereoSurround: true).outputChannels(forSource: 2) == 2)
-+        var p = AVCodecParameters()
-+        av_channel_layout_default(&p.ch_layout, 2)
-+        #expect(s.forStream(&p).stereoSurround)
-+        p.codec_id = AV_CODEC_ID_EAC3
-+        p.profile = 30
-+        #expect(!s.forStream(&p).stereoSurround)
-+        p.profile = 0
-+        p.ch_layout.u.mask = 12
-+        #expect(!s.forStream(&p).stereoSurround)
-+    }
-+
-+    @Test("continuous matrix, frontal downmix and bass separation", arguments: [44100, 48000, 96000])
-+    func surroundMatrix(rate: Int) {
-+        let n = rate / 2
-+        func mix(_ frequency: Double, _ pan: Float, block: Int = 317) -> [Float] {
-+            let dsp = StereoSurroundUpmixer(sampleRate: Int32(rate))
-+            var x = [Float](), y = [Float](repeating: 0, count: n * 6)
-+            for i in 0..<n {
-+                let v = Float(sin(2 * Double.pi * frequency * Double(i) / Double(rate))) * 0.25
-+                x.append(v)
-+                x.append(v * pan)
-+            }
-+            x.withUnsafeBufferPointer { input in
-+                y.withUnsafeMutableBufferPointer { output in
-+                    for i in stride(from: 0, to: n, by: block) {
-+                        dsp.process(input.baseAddress! + i * 2, frames: min(n-i, block), into: output.baseAddress! + i * 6)
-+                    }
-+                }
-+            }
-+            var error: Float = 0
-+            for i in 0..<n {
-+                for c in 0..<2 {
-+                    let back = y[i*6+c] + y[i*6+2] * sqrt(Float(0.5))
-+                    error = max(error, abs(back - x[i*2+c]))
-+                }
-+            }
-+            #expect(error < 1e-6)
-+            #expect(y.allSatisfy { $0.isFinite })
-+            return y
-+        }
-+        func peak(_ y: [Float], _ c: Int) -> Float {
-+            stride(from: n/2*6+c, to: y.count, by: 6).reduce(Float(0)) { max($0, abs(y[$1])) }
-+        }
-+        let mono = mix(1000, 1)
-+        #expect(peak(mono, 2) > 0.29)
-+        #expect(peak(mono, 4) == 0 && peak(mono, 5) == 0)
-+        #expect(peak(mono, 3) < 0.00001)
-+        #expect(peak(mix(40, 1), 3) > 0.045)
-+        let single = mix(500, 0)
-+        #expect(peak(single, 2) == 0 && peak(single, 4) == 0 && peak(single, 5) == 0)
-+        let side = mix(377, -1)
-+        #expect(peak(side, 2) == 0 && peak(side, 3) == 0)
-+        #expect(peak(side, 4) > 0.1 && peak(side, 5) > 0.1)
-+        #expect(side == mix(377, -1, block: n))
-+    }
-+
-+    @Test("bridge encodes six channels and software PCM preserves stereo timing across a flush")
-+    func surroundPipelines() throws {
-+        let s = AudioShaping(stereoSurround: true)
-+        let wav = makeStereoWAV(impulseAt: 60000)
-+        let bridge = try bridgedLeftChannel(sourceChannels: 2, shaping: s, wav: wav)
-+        #expect(bridge.channels == 6)
-+        #expect(!bridge.left.isEmpty)
-+        try withAudioStream(wav) { stream, packets in
-+            let decoder = AudioDecoder()
-+            decoder.shaping = s
-+            try decoder.open(stream: stream)
-+            defer { decoder.close() }
-+            var previous: [Float]?
-+            for _ in 0..<2 {
-+                var buffers = packets.flatMap { decoder.decode(packet: $0) }
-+                buffers.append(contentsOf: decoder.drain())
-+                var samples: [Float] = []
-+                for b in buffers {
-+                    let block = try #require(CMSampleBufferGetDataBuffer(b))
-+                    let n = CMSampleBufferGetNumSamples(b)
-+                    #expect(CMBlockBufferGetDataLength(block) == n * 24)
-+                    #expect(abs(CMSampleBufferGetPresentationTimeStamp(b).seconds - Double(samples.count/6)/48000) <= 1.0/48000)
-+                    var data = [Float](repeating: 0, count: n * 6)
-+                    _ = data.withUnsafeMutableBytes {
-+                        CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
-+                    }
-+                    samples.append(contentsOf: data)
-+                }
-+                try #require(samples.count == 96000 * 6)
-+                #expect(samples[60000 * 6] > 0.3)
-+                if let previous { #expect(samples.elementsEqual(previous)) }
-+                previous = samples
-+                decoder.flush()
-+            }
-+        }
-+    }
  }
 diff --git a/Sources/AetherEngine/Audio/Shaping/StereoSurroundUpmixer.swift b/Sources/AetherEngine/Audio/Shaping/StereoSurroundUpmixer.swift
 new file mode 100644
@@ -524,3 +368,160 @@ index 00000000..2ae6acf6
 +        }
 +    }
 +}
+diff --git a/Sources/AetherEngine/Audio/SoftwareAudioProducerFactory.swift b/Sources/AetherEngine/Audio/SoftwareAudioProducerFactory.swift
+index 8733f4cc..02381d95 100644
+--- a/Sources/AetherEngine/Audio/SoftwareAudioProducerFactory.swift
++++ b/Sources/AetherEngine/Audio/SoftwareAudioProducerFactory.swift
+@@ -62,6 +62,7 @@ struct SoftwareAudioProducerFactory {
+             EngineLog.emit("\(logPrefix) audio: DTS:X rendering is off for this load (rendersDTSXObjectAudio false)",
+                            category: .swPlayback)
+         }
++        let audioShaping = self.audioShaping.forStream(par)
+         let shapes = audioShaping.isActive(forSourceChannels: par.pointee.ch_layout.nb_channels)
+         func pcm() throws -> (producer: any SoftwareAudioProducing, route: SoftwareAtmosRoute) {
+             let decoder = AudioDecoder()
+diff --git a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
+index 1671c03b..65cc5138 100644
+--- a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
++++ b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
+@@ -665,7 +665,7 @@ final class SoftwarePlaybackHost {
+         audioRoute = made.route
+         audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator(
+             decodesWidePCM: WidePCMLayout.decodesWide(stream.pointee.codecpar, shaping: audioShaping, mode: audioBridgeMode))
+-        audioShapingApplied = audioShaping.isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
++        audioShapingApplied = audioShaping.forStream(stream.pointee.codecpar).isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
+             && made.route.carriesShaping(audioShaping)
+         selection.replace(streamIndex: index, decoder: made.producer, timeBaseSeconds: timeBaseSeconds)
+         outgoing?.close()
+@@ -1866,7 +1866,7 @@ final class SoftwarePlaybackHost {
+                 // A stop() can land on the suspension above, as on the ones below.
+                 guard !stopRequested else { made.producer.close(); return }
+                 self.audioDecoder = made.producer
+-                self.audioShapingApplied = audioShaping.isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
++                self.audioShapingApplied = audioShaping.forStream(acp).isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
+                     && made.route.carriesShaping(audioShaping)
+                 self.audioRoute = made.route
+                 self.audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator(
+diff --git a/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift b/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift
+index e71ec9f8..98a11996 100644
+--- a/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift
++++ b/Sources/AetherEngine/Video/HLSVideoEngine+AudioRoute.swift
+@@ -231,6 +231,7 @@ extension HLSVideoEngine {
+         let forcedDrop = forcedForTesting || knownUndecodable
+         jocObjectsProbe = nil
+         // AE#923: shaping needs PCM, so it takes the session past stream copy and object rendering.
++        let audioShaping = sourceAudioStream.map { self.audioShaping.forStream($0.pointee.codecpar) } ?? self.audioShaping
+         let shapes = audioShaping.isActive(
+             forSourceChannels: sourceAudioStream?.pointee.codecpar.pointee.ch_layout.nb_channels ?? 0)
+         audioShapingApplied = false
+diff --git a/Tests/AetherEngineTests/AudioShapingTests.swift b/Tests/AetherEngineTests/AudioShapingTests.swift
+index 76af6ff1..8346d868 100644
+--- a/Tests/AetherEngineTests/AudioShapingTests.swift
++++ b/Tests/AetherEngineTests/AudioShapingTests.swift
+@@ -574,4 +574,106 @@ struct AudioShapingTests {
+             #expect(total == 96_000, "\(total) samples out for 96000 in")
+         }
+     }
++
++    @Test("surround only expands stereo and respects headphones and caps")
++    func surroundGate() throws {
++        let s = AudioShaping(stereoSurround: true)
++        for width: Int32 in [0, 1, 2, 6, 8] {
++            #expect(s.isActive(forSourceChannels: width) == (width == 2))
++            #expect(s.outputChannels(forSource: width) == (width == 2 ? 6 : width))
++        }
++        #expect(AudioShaping(maxChannels: 2, stereoSurround: true).outputChannels(forSource: 2) == 2)
++        #expect(AudioShaping(binaural: true, stereoSurround: true).outputChannels(forSource: 2) == 2)
++        var p = AVCodecParameters()
++        av_channel_layout_default(&p.ch_layout, 2)
++        #expect(s.forStream(&p).stereoSurround)
++        p.codec_id = AV_CODEC_ID_EAC3
++        p.profile = 30
++        #expect(!s.forStream(&p).stereoSurround)
++        p.profile = 0
++        p.ch_layout.u.mask = 12
++        #expect(!s.forStream(&p).stereoSurround)
++    }
++
++    @Test("continuous matrix, frontal downmix and bass separation", arguments: [44100, 48000, 96000])
++    func surroundMatrix(rate: Int) {
++        let n = rate / 2
++        func mix(_ frequency: Double, _ pan: Float, block: Int = 317) -> [Float] {
++            let dsp = StereoSurroundUpmixer(sampleRate: Int32(rate))
++            var x = [Float](), y = [Float](repeating: 0, count: n * 6)
++            for i in 0..<n {
++                let v = Float(sin(2 * Double.pi * frequency * Double(i) / Double(rate))) * 0.25
++                x.append(v)
++                x.append(v * pan)
++            }
++            x.withUnsafeBufferPointer { input in
++                y.withUnsafeMutableBufferPointer { output in
++                    for i in stride(from: 0, to: n, by: block) {
++                        dsp.process(input.baseAddress! + i * 2, frames: min(n-i, block), into: output.baseAddress! + i * 6)
++                    }
++                }
++            }
++            var error: Float = 0
++            for i in 0..<n {
++                for c in 0..<2 {
++                    let back = y[i*6+c] + y[i*6+2] * sqrt(Float(0.5))
++                    error = max(error, abs(back - x[i*2+c]))
++                }
++            }
++            #expect(error < 1e-6)
++            #expect(y.allSatisfy { $0.isFinite })
++            return y
++        }
++        func peak(_ y: [Float], _ c: Int) -> Float {
++            stride(from: n/2*6+c, to: y.count, by: 6).reduce(Float(0)) { max($0, abs(y[$1])) }
++        }
++        let mono = mix(1000, 1)
++        #expect(peak(mono, 2) > 0.29)
++        #expect(peak(mono, 4) == 0 && peak(mono, 5) == 0)
++        #expect(peak(mono, 3) < 0.00001)
++        #expect(peak(mix(40, 1), 3) > 0.045)
++        let single = mix(500, 0)
++        #expect(peak(single, 2) == 0 && peak(single, 4) == 0 && peak(single, 5) == 0)
++        let side = mix(377, -1)
++        #expect(peak(side, 2) == 0 && peak(side, 3) == 0)
++        #expect(peak(side, 4) > 0.1 && peak(side, 5) > 0.1)
++        #expect(side == mix(377, -1, block: n))
++    }
++
++    @Test("bridge encodes six channels and software PCM preserves stereo timing across a flush")
++    func surroundPipelines() throws {
++        let s = AudioShaping(stereoSurround: true)
++        let wav = makeStereoWAV(impulseAt: 60000)
++        let bridge = try bridgedLeftChannel(sourceChannels: 2, shaping: s, wav: wav)
++        #expect(bridge.channels == 6)
++        #expect(!bridge.left.isEmpty)
++        try withAudioStream(wav) { stream, packets in
++            let decoder = AudioDecoder()
++            decoder.shaping = s
++            try decoder.open(stream: stream)
++            defer { decoder.close() }
++            var previous: [Float]?
++            for _ in 0..<2 {
++                var buffers = packets.flatMap { decoder.decode(packet: $0) }
++                buffers.append(contentsOf: decoder.drain())
++                var samples: [Float] = []
++                for b in buffers {
++                    let block = try #require(CMSampleBufferGetDataBuffer(b))
++                    let n = CMSampleBufferGetNumSamples(b)
++                    #expect(CMBlockBufferGetDataLength(block) == n * 24)
++                    #expect(abs(CMSampleBufferGetPresentationTimeStamp(b).seconds - Double(samples.count/6)/48000) <= 1.0/48000)
++                    var data = [Float](repeating: 0, count: n * 6)
++                    _ = data.withUnsafeMutableBytes {
++                        CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
++                    }
++                    samples.append(contentsOf: data)
++                }
++                try #require(samples.count == 96000 * 6)
++                #expect(samples[60000 * 6] > 0.3)
++                if let previous { #expect(samples.elementsEqual(previous)) }
++                previous = samples
++                decoder.flush()
++            }
++        }
++    }
+ }

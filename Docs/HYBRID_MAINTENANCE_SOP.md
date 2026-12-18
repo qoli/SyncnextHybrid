@@ -1,6 +1,6 @@
 # SyncnextHybrid 維護 SOP
 
-更新日期：2026-12-07
+更新日期：2026-12-18
 狀態：Active  
 Owner：SyncnextHybrid
 
@@ -336,6 +336,53 @@ root commit 只允許包含：
 任何問題沒有證據即不得更新 pin。
 
 ## 8. 決策摘要
+
+### 套用 AetherEngine 7.84.0（2026-12-18）
+
+派工時 7.83.1，2026-12-18 複核 [Latest 正式版](https://github.com/superuser404notfound/AetherEngine/releases/tag/7.84.0)
+為 7.84.0（`da31ca6ab0286ae2363c6a53b728f7379e81bd76`）。依原始
+Package.swift 的 4.2.x 要求選用 FFmpegBuild 4.2.0（FFmpeg 9.1，
+`1640e724dd7502ce0daf02fb57d1bf630a2f8055`），LibTrueHD 解析為 3.2.1。
+上游已含 #1262 的 AAC-LC／AC-3 靜音補幀（452474945），此邏輯由上游維護。
+對照原有 12 個 Patch，沒有可完整退役的項目。
+
+- 原樣重放 0011、0013、0014。載入後的 sourceVideoBitrate 無法取代
+  SourceProbe 的 videoBitrate 與 containerBitrate，仍須驗證未知值為零。
+- 0001 保持本機 FFmpegBuild。0002 保留獨立讀取介面。0004 沿用上游
+  audioLeadIn，另記錄指紋分析所需的音訊時間軸位移。
+- 0007 跟隨新的 TLS delegate 保留請求觀測。0009 保留各音訊後端的
+  lossless 參數。0012 跟隨光碟目錄掃描、標題選取與 range 取消流程。
+- 0015 保留字幕時間戳與外掛字幕偏移。0016 的軟解音軌資格判定移至
+  SoftwareAudioProducerFactory。0017 保留上游重建期間的播放意圖與
+  HLS 成長選項，升混仍只接受符合條件的點播來源。
+
+驗證紀錄：
+
+- 接續既有兩輪重播，兩次 Hybrid 各執行 204 項，4 項外部 fixture 測試跳過，
+  零失敗。兩個 detached 子模組的現況與自官方 pin 重新套用 series 的 tree 一致。
+  依賴圖使用本機 FFmpegBuild。Hybrid generic tvOS、SyncNext generic tvOS、
+  generic tvOS Simulator 及書房電視簽章 Debug 建置通過。App 既有直接匯入
+  AetherEngine 的程式碼仍在，本次沒有新增此依賴。
+- Aether 焦點測試涵蓋音訊補幀、升混、快取、停播保留、音訊 tap、光碟 Range、
+  請求診斷及字幕時間軸。追加一輪 XCTest 18 項及 Swift Testing 89 項通過。
+- [#1262](https://github.com/superuser404notfound/AetherEngine/issues/1262#issuecomment-7706298957)
+  使用原始合成片。放入 App 的 `Library/Caches/AE1262/`，用 Debug case
+  `Aether1262` 分別帶 `--fixture=base` 與 `--fixture=adjusted`，直接播放另加
+  `--direct`。loopback 存出的 `<runID>.mp4` 包含 init 及 79 個順序分片。
+  書房電視 tvOS 26.6.1 兩檔皆經 nativeAVPlayer 以 1× 播過最後一組標記，
+  adjusted 再 seek 至 290 秒並播放至 317.91 秒。直接 AVPlayer 兩檔均完成
+  連播與 290 秒 seek 後重播。直接播放 adjusted 首輪遇到 App 狀態切換後
+  逾時，從頭重跑通過。另以 AV1 測得 avKitProxy 在 122 秒 seek 前後時鐘
+  前進，independentDemuxer 讀取所選音軌 2–5 秒取得 143,999 PCM frames。
+- 兩檔各保留 8,000 個視訊及 15,000 個非負 PTS AAC 封包的內容與時間戳。
+  base 未補幀，adjusted 補 27 幀（576 ms）。以 AVAssetReader 計算每組
+  提示音相對首音的樣本距離，再對照閃光時間並扣除 base，片尾差異由
+  588 ms 降至 12 ms，100 組最大差異 32 ms。原始 AAC 封包的 PTS 與
+  累計樣本位置最大差異 20 ms。兩種量測不可混用。
+- 保留限制：adjusted 有 21 個補幀在 fMP4 trun 的時長為零，與下一幀同 PTS。
+  未套 Patch 的官方 7.84.0、套 Patch 的 macOS aetherctl 與書房電視
+  組裝結果逐位元組相同。未改上游封裝。無 HDMI 同時鐘影音擷取，
+  無法據此判定實體輸出同步，原始節目全片也未複驗。
 
 ### 套用 AetherEngine 7.78.0（2026-12-05）
 

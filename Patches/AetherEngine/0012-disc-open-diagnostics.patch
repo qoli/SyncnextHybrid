@@ -1,32 +1,32 @@
 diff --git a/Sources/AetherEngine/Demuxer/Demuxer.swift b/Sources/AetherEngine/Demuxer/Demuxer.swift
-index 4304cfae..82bc687a 100644
+index 29416cba..1cffc83e 100644
 --- a/Sources/AetherEngine/Demuxer/Demuxer.swift
 +++ b/Sources/AetherEngine/Demuxer/Demuxer.swift
-@@ -760,6 +760,7 @@ public final class Demuxer: @unchecked Sendable {
-             // out of RAM). Falls back to the normal local open when not a disc.
+@@ -940,6 +940,7 @@ public final class Demuxer: @unchecked Sendable {
              if url.isFileURL, let fileReader = FileIOReader(url: url),
-                let discInfo = try DiscReader.wrap(fileReader, selectTitleID: selectTitleID, cacheKey: url.absoluteString) {
+                let discInfo = try DiscReader.wrap(fileReader, selectTitleID: selectTitleID, selectPlaylist: selectPlaylist,
+                                                   cacheKey: url.absoluteString) {
 +                DiscOpenTrace.mark("stage=recognition_complete")
                  adoptDiscInfo(discInfo)
                  auditSource = nil
                  let bridge = CustomIOReaderBridge(reader: discInfo.reader)
-@@ -905,6 +906,7 @@ public final class Demuxer: @unchecked Sendable {
-     /// Opens `url` through the disc adapter. False when the source is unreachable or is not a
+@@ -1124,6 +1125,7 @@ public final class Demuxer: @unchecked Sendable {
      /// recognizable disc, in which case any warm is back in the store for the streaming reader.
-     private func openHTTPDiscImage(url: URL, extraHeaders: [String: String], selectTitleID: Int?) throws -> Bool {
+     private func openHTTPDiscImage(url: URL, extraHeaders: [String: String], selectTitleID: Int?,
+                                    selectPlaylist: String?) throws -> Bool {
 +        DiscOpenTrace.mark("stage=size_probe")
          let warm = HTTPDiscIOReader.takePrewarm(for: url, extraHeaders: extraHeaders)
          // Registered before the probe, and the close flag read after it: markClosed() sets the flag and
          // then cancels, so whichever side runs second still stops the open (audit DMX-201).
-@@ -941,6 +943,7 @@ public final class Demuxer: @unchecked Sendable {
+@@ -1160,6 +1162,7 @@ public final class Demuxer: @unchecked Sendable {
              }
              let discInfo: DiscInfo?
              do {
 +                DiscOpenTrace.mark("stage=disc_recognition")
-                 discInfo = try DiscReader.wrap(discReader, selectTitleID: selectTitleID, cacheKey: url.absoluteString)
+                 discInfo = try DiscReader.wrap(discReader, selectTitleID: selectTitleID, selectPlaylist: selectPlaylist,
+                                                cacheKey: url.absoluteString)
              } catch {
-                 releaseOwnedSourceReader()
-@@ -948,6 +951,7 @@ public final class Demuxer: @unchecked Sendable {
+@@ -1168,6 +1171,7 @@ public final class Demuxer: @unchecked Sendable {
                  throw error
              }
              if let discInfo {
@@ -52,11 +52,11 @@ index 00000000..bca2326d
 +    }
 +}
 diff --git a/Sources/AetherEngine/Disc/DiscReader.swift b/Sources/AetherEngine/Disc/DiscReader.swift
-index 68cddd37..98f10c44 100644
+index 3f09cec5..86b8d678 100644
 --- a/Sources/AetherEngine/Disc/DiscReader.swift
 +++ b/Sources/AetherEngine/Disc/DiscReader.swift
-@@ -38,22 +38,27 @@ enum DiscReader {
-                            udfAnchorChecked: Bool = false) throws -> DiscInfo? {
+@@ -38,26 +38,31 @@ enum DiscReader {
+                            cacheKey: String? = nil, udfAnchorChecked: Bool = false) throws -> DiscInfo? {
          guard udfAnchorChecked || looksLikeUDF(reader) else { return nil }
          EngineLog.emit("[disc] UDF anchor present; attempting Blu-ray BDMV", category: .demux)
 +        DiscOpenTrace.mark("stage=udf_volume")
@@ -74,63 +74,67 @@ index 68cddd37..98f10c44 100644
              return nil
          }
 +        DiscOpenTrace.mark("stage=playlist_directory")
-         let playlistDir = (try? udf.list(path: ["BDMV", "PLAYLIST"])) ?? []
+         let listing = (try? udf.listing(path: ["BDMV", "PLAYLIST"])) ?? (entries: [], complete: true)
+         let playlistDir = listing.entries
 +        DiscOpenTrace.mark("stage=playlist_scan")
-         let parsed = scanPlaylists(playlistDir,
-                                    extents: { (try? udf.extents(of: $0)) ?? [] },
-                                    read: { readAll(reader, $0) })
-+        DiscOpenTrace.mark("stage=title_selection parsed=\(parsed.count)")
-         let titles = BDTitleSelector.enumerateTitles(parsed)
-         guard !titles.isEmpty else {
-             EngineLog.emit("[disc] BDMV present but no parseable .mpls (\(playlistDir.count) PLAYLIST entries, \(parsed.count) parsed); cannot select a title", category: .demux)
-@@ -61,7 +66,9 @@ enum DiscReader {
+         let scan = scanPlaylistDirectory(playlistDir, name: \.name,
+                                          extents: { (try? udf.extents(of: $0)) ?? [] },
+                                          read: { readAll(reader, $1) })
+         if !listing.complete {
+             EngineLog.emit("[disc] BDMV/PLAYLIST directory read only in part (\(playlistDir.count) entries)", category: .demux)
          }
-         let selectedIndex = selectTitleID.flatMap { titles.indices.contains($0) ? $0 : nil } ?? 0
++        DiscOpenTrace.mark("stage=title_selection parsed=\(scan.parsed.count)")
+         let (titles, inventory) = BDTitleSelector.titlesAndInventory(
+             scan, forcedStop: listing.complete ? nil : .directoryIncomplete)
+         guard !titles.isEmpty else {
+@@ -66,8 +71,11 @@ enum DiscReader {
+         }
+         let selectedIndex = selectedTitleIndex(titles, selectTitleID: selectTitleID, selectPlaylist: selectPlaylist)
          let selected = titles[selectedIndex]
 +        DiscOpenTrace.mark("stage=stream_directory")
          let streamDir = (try? udf.list(path: ["BDMV", "STREAM"])) ?? []
 +        DiscOpenTrace.mark("stage=clip_extents")
          let streamIndex = Dictionary(streamDir.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
-         let assembled = assembleBluRayTitle(
-             clipIDs: selected.bdClipIDs ?? [],
-@@ -82,12 +89,15 @@ enum DiscReader {
-         }
-         let totalBytes = allExtents.reduce(Int64(0)) { $0 + max(0, $1.length) }
-         EngineLog.emit("[disc] Blu-ray recognized: \(titles.count) title(s), selected \(selectedIndex) playlist=\(selected.bdPlaylist ?? "-") clips=\(selected.bdClipIDs ?? []) m2ts-extents=\(allExtents.count) bytes=\(totalBytes) clipSpans=\(clipTimeline.count) stnLanguages=\(selected.streamLanguages.count)", category: .demux)
 +        DiscOpenTrace.mark("stage=clipinfo_directory")
          let clipInfoDir = (try? udf.list(path: ["BDMV", "CLIPINF"])) ?? []
-+        DiscOpenTrace.mark("stage=seek_table")
-         let seekTable = buildSeekTable(title: selected, resolved: assembled.resolved) { clip in
-             guard let entry = clipInfoDir.first(where: { $0.name.caseInsensitiveCompare("\(clip).clpi") == .orderedSame }),
-                   let extents = try? udf.extents(of: entry), !extents.isEmpty else { return nil }
-             return readAll(reader, extents)
+         var extentsByClip: [String: [(offset: Int64, length: Int64)]?] = [:]
+         func extentsOfClip(_ clip: String) -> [(offset: Int64, length: Int64)]? {
+@@ -104,11 +112,13 @@ enum DiscReader {
          }
+         let totalBytes = allExtents.reduce(Int64(0)) { $0 + max(0, $1.length) }
+         EngineLog.emit("[disc] Blu-ray recognized: \(titles.count) title(s), selected \(selectedIndex) playlist=\(selected.bdPlaylist ?? "-") clips=\(selected.bdClipIDs ?? []) m2ts-extents=\(allExtents.count) bytes=\(totalBytes) clipSpans=\(clipTimeline.count) cutItems=\(plan.cutCount) excludedPlaylists=\(inventory.excluded.count) scanStop=\(inventory.scanStop?.rawValue ?? "-") stnLanguages=\(selected.streamLanguages.count)", category: .demux)
++        DiscOpenTrace.mark("stage=seek_table")
+         let seekTable = buildSeekTable(title: selected, plan: plan, resolved: assembled.resolved, entriesOf: entriesOf)
+         // The selected title's duration and chapters as its cut parts play (AE#1169).
+         var published = titles
+         published[selectedIndex] = plan.retimed(selected)
+         // A pick by playlist is cached under the id it resolved to, never under the main title's nil.
 +        DiscOpenTrace.mark("stage=recognition_store")
-         storeRecognition(cacheKey: cacheKey, selectTitleID: selectTitleID,
-                          formatHint: "mpegts", titles: titles, selectedIndex: selectedIndex,
-                          extents: allExtents, clipTimeline: clipTimeline, seekTable: seekTable)
-@@ -291,6 +301,7 @@ enum DiscReader {
+         storeRecognition(cacheKey: cacheKey, selectTitleID: selectPlaylist == nil ? selectTitleID : selectedIndex,
+                          formatHint: "mpegts", titles: published, selectedIndex: selectedIndex,
+                          extents: allExtents, clipTimeline: clipTimeline, seekTable: seekTable,
+@@ -414,6 +424,7 @@ enum DiscReader {
                              clipTimeline: cached.clipTimeline, seekTable: cached.seekTable,
-                             dvdTimeMap: cached.dvdTimeMap)
+                             dvdTimeMap: cached.dvdTimeMap, playlistInventory: cached.playlistInventory)
          }
 +        DiscOpenTrace.mark("stage=format_signatures")
          guard looksLikeISO9660(reader) else {
              // The anchor is read once: a probe's input budget counts every read recognition makes.
              guard looksLikeUDF(reader) else { return nil }
 diff --git a/Sources/AetherEngine/IO/HTTPDiscIOReader.swift b/Sources/AetherEngine/IO/HTTPDiscIOReader.swift
-index 4b8a1091..17f35329 100644
+index ff424cd0..6a316956 100644
 --- a/Sources/AetherEngine/IO/HTTPDiscIOReader.swift
 +++ b/Sources/AetherEngine/IO/HTTPDiscIOReader.swift
 @@ -436,7 +436,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
-             cancelLock.lock(); let stop = cancelled; cancelLock.unlock()
-             if stop { return nil }
+             cancelLock.lock(); let halt = cancelled; cancelLock.unlock()
+             if halt || stop?.isStopped == true { return nil }
              let response = Self.rangeGet(url: url, extraHeaders: extraHeaders, session: session,
--                                         timeout: requestTimeout, offset: offset, length: length)
-+                                         timeout: requestTimeout, offset: offset, length: length, attempt: attempt + 1)
+-                                         timeout: requestTimeout, offset: offset, length: length, stop: stop)
++                                         timeout: requestTimeout, offset: offset, length: length, attempt: attempt + 1, stop: stop)
              if let response, !response.body.isEmpty {
                  transferLock.lock(); transferredBytes &+= Int64(response.body.count); transferLock.unlock()
              }
-@@ -471,7 +471,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
+@@ -481,7 +481,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
              defer { OriginRequestBudget.shared.release(ticket) }
              if shouldAbort?() == true { return .unreachable }
              let r = rangeGet(url: url, extraHeaders: extraHeaders, session: session,
@@ -139,19 +143,19 @@ index 4b8a1091..17f35329 100644
              if shouldAbort?() == true { return .unreachable }
              if let r = r, r.status == 206, let cr = r.contentRange,
                 let total = parseContentRangeTotal(cr) {
-@@ -524,7 +524,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
-     /// AVIOReader leak (see `AVIOReader.persistentSession`): the owner was always the caller
+@@ -535,7 +535,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
      /// thread's pool, and delegate-based delivery fixed that path by keeping the body off it.
+     /// `stop` (AE#1219) cancels the request when it is stopped, and a stopped one is never sent.
      static func rangeGet(url: URL, extraHeaders: [String: String], session: URLSession,
--                                 timeout: TimeInterval, offset: Int64, length: Int) -> RangeResponse? {
-+                                 timeout: TimeInterval, offset: Int64, length: Int, attempt: Int = 1) -> RangeResponse? {
-         autoreleasepool {
-             var req = URLRequest(engineURL: url, timeoutInterval: timeout)
-             req.httpMethod = "GET"
-@@ -536,12 +536,21 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
-             delegate.onCompletion = { sem.signal() }
-             let task = session.dataTask(with: req)
-             task.delegate = delegate
+-                         timeout: TimeInterval, offset: Int64, length: Int,
++                         timeout: TimeInterval, offset: Int64, length: Int, attempt: Int = 1,
+                          stop: RangeFetchStop? = nil) -> RangeResponse? {
+         if stop?.isStopped == true { return nil }
+         return autoreleasepool {
+@@ -555,12 +555,21 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
+                 return nil
+             }
+             defer { stop?.detach() }
 +            let start = DiscOpenTrace.enabled ? ProcessInfo.processInfo.systemUptime : 0
 +            func trace(_ result: String, received: Int = 0, headTime: Double? = nil) {
 +                DiscOpenTrace.mark("range=\(offset) length=\(length) attempt=\(attempt) result=\(result) bytes=\(received) start=\(start) head=\(headTime.map { String($0) } ?? "none")")
@@ -171,15 +175,15 @@ index 4b8a1091..17f35329 100644
              let body = delegate.body
              Self.recordFetched(bytes: body.count)
              return RangeResponse(status: http.statusCode,
-@@ -593,6 +602,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
- private final class RangeFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+@@ -612,6 +621,7 @@ final class HTTPDiscIOReader: IOReader, SourceTransferCounting, @unchecked Senda
+ private final class RangeFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
      private let offset: Int64
      private let length: Int
 +    private(set) var headerTime: Double?
      private(set) var response: HTTPURLResponse?
      private(set) var answer: AVIOReader.RangeAnswer = .unjudged
      private(set) var body = Data()
-@@ -622,6 +632,7 @@ private final class RangeFetchDelegate: NSObject, URLSessionDataDelegate, @unche
+@@ -633,6 +643,7 @@ private final class RangeFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
              completionHandler(.cancel)
              return
          }
