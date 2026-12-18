@@ -1,0 +1,185 @@
+diff --git a/Sources/AetherEngine/AetherEngine+DynamicRange.swift b/Sources/AetherEngine/AetherEngine+DynamicRange.swift
+index 2d0d9c0e..049f285c 100644
+--- a/Sources/AetherEngine/AetherEngine+DynamicRange.swift
++++ b/Sources/AetherEngine/AetherEngine+DynamicRange.swift
+@@ -149,6 +149,7 @@ extension AetherEngine {
+     func adoptRebuildSourceInputs(_ inputs: DynamicRangeSourceInputs) {
+         // First: the `sourceDVProfile` sinks may read `sessionDolbyVisionHandling`, and the outgoing title's
+         // RPU reading would correct the new title's record there (AE#532). The new title has not been read.
++        sourceHasOnlyProfile7BasePictures = false
+         sourceDolbyVisionRPUProfile = nil
+         sourceDVBLCompatID = inputs.dvBLCompatID
+         sourceDolbyVisionBaseLayerPresentable = inputs.baseLayerPresentable
+diff --git a/Sources/AetherEngine/AetherEngine.swift b/Sources/AetherEngine/AetherEngine.swift
+index df9b0024..0bbd17e8 100644
+--- a/Sources/AetherEngine/AetherEngine.swift
++++ b/Sources/AetherEngine/AetherEngine.swift
+@@ -791,13 +791,15 @@ public final class AetherEngine: ObservableObject {
+     /// RPU could not be read. Held for the same reason as `sourceDVBLCompatID`: a reload has to judge the
+     /// source after the probe that measured it is gone.
+     var sourceDolbyVisionRPUProfile: Int? = nil
++    var sourceHasOnlyProfile7BasePictures = false
+     /// The `LoadOptions.dolbyVisionHandling` this session plays under, resolved against the loaded
+     /// source (AE#1157): `.automatic` or `.baseLayerOnly`, never `.baseLayerOnlyForProfile7`. A host that
+     /// shows what the Profile 7-only choice did reads this after `load` returns; it already counts a
+     /// Profile 5 record its own RPU corrected to 7 (AE#532), which `sourceDVProfile` does not show.
+     /// Every rebuild hands this to the routes.
+     public var sessionDolbyVisionHandling: DolbyVisionHandling {
+-        loadedOptions.dolbyVisionHandling.resolved(forDolbyVisionProfile: routedDVProfile)
++        if sourceHasOnlyProfile7BasePictures { return .baseLayerOnly }
++        return loadedOptions.dolbyVisionHandling.resolved(forDolbyVisionProfile: routedDVProfile)
+     }
+     /// The Dolby Vision profile the loaded session routes as: the record's, or the one its own RPU
+     /// corrected it to (AE#532).
+@@ -6050,6 +6052,7 @@ public final class AetherEngine: ObservableObject {
+         // AE#532: what this source's own RPU says, and the profile the route should believe instead of
+         // the record. Both stay nil for every source but a Profile 5 record over a BT.2020 YCbCr HDR VUI.
+         var detectedDVRPUProfile: Int? = nil
++        var onlyBasePictures = false
+         var correctedDVProfile: Int? = nil
+         var detectedCodecID: AVCodecID = AV_CODEC_ID_NONE
+         var detectedFieldOrder: AVFieldOrder = AV_FIELD_UNKNOWN
+@@ -6185,6 +6188,16 @@ public final class AetherEngine: ObservableObject {
+                 // RPU corrected to 7 counts as 7. Every route decision below reads `sessionDVHandling`.
+                 sessionDVHandling = options.dolbyVisionHandling.resolved(
+                     forDolbyVisionProfile: correctedDVProfile ?? detectedDVProfileNum)
++                if detectedDVProfileNum == 7, detectedDVBLCompatIDNum == 6,
++                   detectedDVBaseLayerPresentable, !options.isLive, case .url = source {
++                    onlyBasePictures = await BlockingWork.detached(priority: .userInitiated) {
++                        Profile7PictureAudit.containsOnlyBasePictures(probe, index: videoIdx)
++                    }.value
++                    if onlyBasePictures {
++                        sessionDVHandling = .baseLayerOnly
++                        EngineLog.emit("[AetherEngine] AE#1310 P7 record with no RPU or EL in opening pictures, presenting HDR10 base", category: .engine)
++                    }
++                }
+                 presentsDolbyVisionBaseLayer = sessionDVHandling == .baseLayerOnly
+                     && detectedDVBaseLayerPresentable
+                 if detectedFormat == .dolbyVision,
+@@ -6418,6 +6431,7 @@ public final class AetherEngine: ObservableObject {
+         sourceDVBLCompatID = detectedDVBLCompatIDNum
+         sourceDolbyVisionBaseLayerPresentable = detectedDVBaseLayerPresentable
+         // Before `sourceDVProfile`: its sinks may read `sessionDolbyVisionHandling`, which needs both.
++        sourceHasOnlyProfile7BasePictures = onlyBasePictures
+         sourceDolbyVisionRPUProfile = detectedDVRPUProfile
+         sourceVideoFormat = detectedFormat
+         sessionClampedVideoFormat = effectiveFormat
+@@ -9045,6 +9059,7 @@ public final class AetherEngine: ObservableObject {
+         sourceVideoProcessingDisabled = nil
+         sourceSoftwareOnlyForVideoProcessing = false
+         sourceVideoProcessingFrameRate = nil
++        sourceHasOnlyProfile7BasePictures = false
+         sourceDolbyVisionRPUProfile = nil
+         sourceMeasuredFrameRate = nil
+         sessionPanelHDRReadout = nil
+diff --git a/Sources/AetherEngine/Video/Profile7PictureAudit.swift b/Sources/AetherEngine/Video/Profile7PictureAudit.swift
+new file mode 100644
+index 00000000..570dbf77
+--- /dev/null
++++ b/Sources/AetherEngine/Video/Profile7PictureAudit.swift
+@@ -0,0 +1,57 @@
++import AetherLibavcodec
++import AetherLibavutil
++
++/// Some Matroska encodes retain the source's P7 record after encoding only
++/// the PQ base layer. Signalling P8.1 without RPUs can suppress every frame
++/// on Apple TV (AE#1310). Examine the existing probe before choosing a route.
++struct Profile7PictureAudit {
++    private(set) var pictures = 0
++    private(set) var rejected = false
++    var complete: Bool { !rejected && pictures == Demuxer.alternativeTransferVideoPacketBudget }
++
++    mutating func inspect(_ bytes: UnsafeRawBufferPointer, prefix: Int) {
++        guard !rejected, !complete else { return }
++        guard (1...4).contains(prefix), let data = bytes.baseAddress,
++              NALUnitChain.walksExactly(bytes, lengthPrefixSize: prefix) else {
++            rejected = true
++            return
++        }
++        var firstSlices = 0
++        A53SEIParser.forEachNAL(data.assumingMemoryBound(to: UInt8.self), bytes.count, .lengthPrefixed(size: prefix)) { nal, count in
++            // Reject RPU (62), enhancement layer (63), nonzero layer IDs,
++            // invalid headers and ambiguous access units.
++            guard count >= 3, nal[0] & 0x81 == 0, nal[1] >> 3 == 0, nal[1] & 7 != 0 else {
++                rejected = true
++                return
++            }
++            let type = nal[0] >> 1
++            if type >= 62 { rejected = true }
++            if type <= 31 && nal[2] & 0x80 != 0 {
++                if pictures == 0 && !(16...21).contains(type) { rejected = true }
++                firstSlices += 1
++            }
++        }
++        guard firstSlices == 1 else { rejected = true; return }
++        pictures += 1
++    }
++
++    static func containsOnlyBasePictures(_ probe: Demuxer, index: Int32) -> Bool {
++        guard probe.containerFormatName?.split(separator: ",").contains("matroska") == true,
++              let parameters = probe.stream(at: index)?.pointee.codecpar?.pointee,
++              parameters.codec_id == AV_CODEC_ID_HEVC, parameters.color_trc == AVCOL_TRC_SMPTE2084,
++              parameters.color_primaries == AVCOL_PRI_BT2020,
++              let prefix = NALUnitChain.lengthPrefixSize(codecID: parameters.codec_id,
++                  extradata: parameters.extradata, extradataSize: Int(parameters.extradata_size)) else { return false }
++        var audit = Profile7PictureAudit()
++        do {
++            try probe.peekPackets(maxPackets: Demuxer.alternativeTransferPacketBudget) { packet in
++                guard packet.pointee.stream_index == index else { return false }
++                guard let data = packet.pointee.data, packet.pointee.size > 0,
++                      packet.pointee.flags & AV_PKT_FLAG_CORRUPT == 0 else { return true }
++                audit.inspect(UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)), prefix: prefix)
++                return audit.complete || audit.rejected
++            }
++        } catch { return false }
++        return audit.complete
++    }
++}
+diff --git a/Tests/AetherEngineTests/Profile7PictureAuditTests.swift b/Tests/AetherEngineTests/Profile7PictureAuditTests.swift
+new file mode 100644
+index 00000000..ca04eaed
+--- /dev/null
++++ b/Tests/AetherEngineTests/Profile7PictureAuditTests.swift
+@@ -0,0 +1,42 @@
++import Foundation
++import Testing
++@testable import AetherEngine
++
++@Suite("Profile 7 records on Matroska base-layer encodes")
++struct Profile7PictureAuditTests {
++    private let idr: [UInt8] = [0, 0, 0, 3, 40, 1, 128]
++    private let p: [UInt8] = [0, 0, 0, 3, 2, 1, 128]
++
++    private func audit(_ packets: [[UInt8]]) -> Bool {
++        var audit = Profile7PictureAudit()
++        for packet in packets {
++            packet.withUnsafeBytes { audit.inspect($0, prefix: 4) }
++        }
++        return audit.complete
++    }
++
++    @Test func requiresWholeWindowStartingAtRandomAccess() {
++        #expect(audit([idr] + Array(repeating: p, count: 7)))
++        #expect(!audit([idr] + Array(repeating: p, count: 6)))
++        #expect(!audit(Array(repeating: p, count: 8)))
++    }
++
++    @Test func lateMetadataOrDamageKeepsOriginalRoute() {
++        let start = [idr] + Array(repeating: p, count: 6)
++        let tails: [[UInt8]] = [
++            [0, 0, 0, 3, 124, 1, 128], [0, 0, 0, 3, 126, 1, 128],
++            [0, 0, 0, 3, 2, 9, 128], [0, 0, 0, 9, 2], p
++        ]
++        for tail in tails { #expect(!audit(start + [p + tail])) }
++    }
++
++    @Test func matroskaProbeRetainsOpeningPacket() throws {
++        guard let path = ProcessInfo.processInfo.environment["AE_BASE_PICTURE_MKV"] else { return }
++        let probe = Demuxer()
++        try probe.open(url: URL(fileURLWithPath: path))
++        defer { probe.close() }
++        let index = probe.videoStreamIndex
++        #expect(Profile7PictureAudit.containsOnlyBasePictures(probe, index: index))
++        #expect(Profile7PictureAudit.containsOnlyBasePictures(probe, index: index))
++    }
++}

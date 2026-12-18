@@ -149,6 +149,18 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
       不符合條件的清單維持原生播放，接管後重建失敗則明確報錯。
     - 升級需重驗啟播、暫停與續播位置、選軌、字幕保留、關閉及取消。
       上游能在不強制影片軟解下接管有限 TS 音訊並原位切換時退役。
+13. `0018-profile7-base-pictures.patch`
+    - 2026-12-18 依開發者要求修復 [#1310](https://github.com/superuser404notfound/AetherEngine/issues/1310)。
+      僅檢查 URL 點播的 Matroska HEVC Profile 7、相容 ID 6、PQ、BT.2020。
+      沿用現有 Demuxer 的 64 包預讀上限，從隨機存取畫面開始檢查 8 個視訊包。
+      在完整視窗內只看到基礎層畫面、沒有 RPU 和增強層時，使用引擎內建
+      `baseLayerOnly`，保留原生播放。重建沿用判定，換片及停播清除。
+    - 資料不足、預讀失敗、封包異常或含 Dolby Vision 資料時維持原有路由。
+      開頭 8 幀之後才出現 RPU 的混合片可能以 HDR10 基礎層播放。
+      不依賴片名、來源、網盤或播放失敗重試。上游提供同等判定後退役。
+    - 升級時以 `Profile7PictureAuditTests`、`DoviRpuGapFillerTests` 與書房電視的
+      `RenrenMovie` 驗收。設定 `AE_BASE_PICTURE_MKV` 可加入本機片段的預讀驗證。
+      確認原生播放器在 14–20 秒可見片頭字幕，並對照首幀狀態與時間軸。
 
 `0010-subtitle-bitmap-storage.patch` 自 7.62.1 起退役。Hybrid 使用上游 RGBA 儲存，
 並在載入前設定 0 秒字幕偏移。見第 8 節及 [#929 真機驗證](https://github.com/superuser404notfound/AetherEngine/issues/929)。
@@ -336,6 +348,19 @@ root commit 只允許包含：
 任何問題沒有證據即不得更新 pin。
 
 ## 8. 決策摘要
+
+### #1310 原生播放首幀驗收（2026-12-18）
+
+AetherEngine 7.84.0、FFmpegBuild 4.2.0，AppleTV6,2，tvOS 26.6.1。
+沿用 7.78.0 的 30 秒 MKV 片段。封裝宣告 P7，但 722 幀中沒有 NAL 62 或 63。
+原版 MinimalPlayer 走到 22.2 秒仍無首幀。只開啟 `baseLayerOnlyForProfile7`
+即可顯示。只套 `0018`、使用預設選項亦能自動識別，16 秒可見字幕。
+兩個有畫面的對照仍曾出現 AVFoundation -11868，狀態顯示 SDR，未驗證 HDR 輸出。
+
+Syncnext 的 `RenrenMovie` 透過原生 AVPlayer 測得兩條網盤線路均恢復
+3840×2160 畫面，兩輪各 6 次取樣均 ready。百度約 23 秒緩衝耗盡。
+驗收只涵蓋啟播及片頭。引擎相關測試 79 項通過，Hybrid 204 項中 4 項
+外部 fixture 跳過、零失敗。使用獨立 Git index 從 pin 重播兩次，與實作一致。
 
 ### 套用 AetherEngine 7.84.0（2026-12-18）
 
