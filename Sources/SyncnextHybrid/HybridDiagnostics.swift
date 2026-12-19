@@ -6,12 +6,18 @@ import AetherEngine
 public enum HybridNetworkDiagnostics {
     private static let mediaRequestLogBridge: Void = {
         MediaRequestDiagnostics.handler = { line in
-            if let response = HybridMediaResponse(diagnosticLine: line) {
+            if let transfer = HybridMediaTransfer(diagnosticLine: line) {
                 NotificationCenter.default.post(
-                    name: .syncnextHybridMediaResponse,
-                    object: nil,
-                    userInfo: [HybridDiagnosticNotification.mediaResponseKey: response]
+                    name: .syncnextHybridMediaTransfer,
+                    object: transfer
                 )
+                if let response = HybridMediaResponse(transfer) {
+                    NotificationCenter.default.post(
+                        name: .syncnextHybridMediaResponse,
+                        object: nil,
+                        userInfo: [HybridDiagnosticNotification.mediaResponseKey: response]
+                    )
+                }
             }
             HybridDiagnosticEmitter.emit(line)
         }
@@ -75,6 +81,9 @@ public enum HybridMemoryDiagnostics {
 #endif
 
 public extension Notification.Name {
+    static let syncnextHybridMediaTransfer = Notification.Name(
+        "com.qoli.SyncnextHybrid.mediaTransfer"
+    )
     static let syncnextHybridMediaResponse = Notification.Name(
         "com.qoli.SyncnextHybrid.mediaResponse"
     )

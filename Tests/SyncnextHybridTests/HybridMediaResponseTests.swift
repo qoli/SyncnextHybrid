@@ -18,6 +18,22 @@ final class HybridMediaResponseTests: XCTestCase {
         XCTAssertEqual(response.resourceID, source)
     }
 
+    func testFinishedTransferRequiresUncancelledFailureAndPreservesResource() throws {
+        let resource = String(repeating: "b", count: 64)
+        let prefix = "MEDIA_REQUEST event=finished sourceID=\(source) resourceID=\(resource) "
+            + "transport=avio-range finished=true "
+        let line = prefix + "cancelRequested=false errorCode=-1005"
+        let transfer = try XCTUnwrap(HybridMediaTransfer(diagnosticLine: line))
+        XCTAssertTrue(transfer.isAVIO)
+        XCTAssertEqual(transfer.result, .transportError(NSURLErrorNetworkConnectionLost))
+        XCTAssertEqual(transfer.resourceID, resource)
+        XCTAssertNil(HybridMediaResponse(diagnosticLine: line))
+        for suffix in ["cancelRequested=true errorCode=-1005", "cancelRequested=false errorCode=-999",
+                       "cancelRequested=false errorCode=0", "errorCode=-1001"] {
+            XCTAssertNil(HybridMediaTransfer(diagnosticLine: prefix + suffix))
+        }
+    }
+
     func testProgressAndUnclassifiedLinesCannotBecomeFailures() {
         for line in [
             "MEDIA_REQUEST event=progress sourceID=\(source) resourceID=\(source) seq=500 bytes=404",
