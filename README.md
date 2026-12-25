@@ -83,6 +83,18 @@ TS 證據的清單不進入此升混路徑。原生 HLS 未經 PCM 處理。
 相關測試在 AetherEngine 的 `AudioShapingTests`、`Issue268HLSVODIngestTests`
 與本套件的 `HybridRemoteSourceAdmissionTests`。
 
+耳機空間音訊使用 `HybridPlaybackRequest.headphoneSpatialAudio`，預設關閉。
+`setSurround(stereoSurround:headphoneSpatialAudio:)` 一次更新喇叭與耳機的選擇。
+耳機優先，不需要六聲道輸出。Patch 0019 讓立體聲先升混至虛擬 5.1，再交給
+`AUSpatialMixer` 產生雙耳訊號。已知多聲道使用原始聲道布局，不重複升混。
+使用與立體聲環繞相同的有限 TS 接管條件，直播及未接管的 HLS 維持原生音訊。
+`headphoneSpatialAudioApplied` 反映實際管線，與喇叭的 `stereoSurroundApplied`
+分開。對已渲染的原生影片 item 暫停 AVPlayer 二次空間化，換 item 或關閉時
+恢復先前設定。宿主使用單一「自動環繞音效」偏好，按輸出埠與最大聲道數選擇
+升混、雙耳或原音。Hybrid 接受宿主的選擇，不負責推斷佩戴狀態或頭部追蹤。
+聚焦驗證見 `BinauralShapingTests`、`HybridHeadphoneSpatialAudioTests` 及
+[App 驗收規約](../Syncnext/Docs/SPEC/plugin_aether_integration_acceptance_runtime_v2.md#耳機空間音訊)。
+
 Fingerprint V2 的 bounded PCM、明確 source／coverage 失敗下的既有 AAC extraction
 與 matcher 入口，由 session 與
 [RepeatedSegmentFingerprint.swift](Sources/SyncnextHybrid/RepeatedSegmentFingerprint.swift)

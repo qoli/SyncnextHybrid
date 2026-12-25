@@ -1,6 +1,6 @@
 # SyncnextHybrid 維護 SOP
 
-更新日期：2026-12-18
+更新日期：2026-12-26
 狀態：Active  
 Owner：SyncnextHybrid
 
@@ -161,6 +161,19 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
     - 升級時以 `Profile7PictureAuditTests`、`DoviRpuGapFillerTests` 與書房電視的
       `RenrenMovie` 驗收。設定 `AE_BASE_PICTURE_MKV` 可加入本機片段的預讀驗證。
       確認原生播放器在 14–20 秒可見片頭字幕，並對照首幀狀態與時間軸。
+
+14. `0019-headphone-surround.patch`
+    - 依本次指定的耳機空間音訊第一、二階段，串接 `0016` 的立體聲升混與既有
+      `BinauralRenderer`，讓 `0017` 切換有限 TS 時同步傳遞雙耳模式。未更換 pins。
+    - 原來的 `AudioShaping.clamped` 會排除這個組合，公開 audio tap 只能讀取，
+      無法回寫播放中的 PCM。只開 binaural 會略過普通立體聲。另開播放器或獨立
+      解碼時鐘會失去同一條限幅、換軌與跳轉管線，因此沿用原本的解碼及音訊橋接。
+    - 耳機模式下六聲道只存在於渲染器前，輸出與路由協商均為兩聲道。多聲道
+      走原生雙耳渲染，物件音訊維持按來源判斷。引擎提供實際雙耳處理狀態，
+      Hybrid 管理 AVPlayerItem 的空間化，App 管理偏好與標籤。
+    - 升級時重驗雙耳混音器可用性、布局切換、限幅與 PTS、seek 重設、物件音訊、
+      TS 重建及軟解和橋接的處理狀態。未經渲染不得標成雙耳。上游支援立體聲
+      升混後的雙耳輸出、有效狀態與同一 TS 切換時移除此 Patch。
 
 `0010-subtitle-bitmap-storage.patch` 自 7.62.1 起退役。Hybrid 使用上游 RGBA 儲存，
 並在載入前設定 0 秒字幕偏移。見第 8 節及 [#929 真機驗證](https://github.com/superuser404notfound/AetherEngine/issues/929)。

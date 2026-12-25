@@ -1,0 +1,493 @@
+diff --git a/Sources/AetherEngine/AetherEngine+AudioShaping.swift b/Sources/AetherEngine/AetherEngine+AudioShaping.swift
+index f3ef678c..296e1ae9 100644
+--- a/Sources/AetherEngine/AetherEngine+AudioShaping.swift
++++ b/Sources/AetherEngine/AetherEngine+AudioShaping.swift
+@@ -12,6 +12,15 @@ extension AetherEngine {
+     /// The audio shaping in force for this session, as clamped by the engine.
+     public var audioShaping: AudioShaping { loadedOptions.audioShaping }
+ 
++    /// Video paths only. Follows the active producer, not the options for a pending reload.
++    public var binauralAudioActive: Bool {
++        switch playbackBackend {
++        case .native: return nativeVideoSession?.binauralActive == true
++        case .software: return softwareHost?.binauralActive == true
++        default: return false
++        }
++    }
++
+     /// Change the audio shaping while playback runs.
+     ///
+     /// The value is clamped (`AudioShaping.clamped`) and stored in the options every rebuild replays,
+diff --git a/Sources/AetherEngine/AetherEngine+Loading.swift b/Sources/AetherEngine/AetherEngine+Loading.swift
+index 73e7a585..5516634d 100644
+--- a/Sources/AetherEngine/AetherEngine+Loading.swift
++++ b/Sources/AetherEngine/AetherEngine+Loading.swift
+@@ -2303,7 +2303,9 @@ extension AetherEngine {
+     func ownSourceChannels(audioSourceStreamIndex: Int32? = nil) -> Int? {
+         let lookupIndex = audioSourceStreamIndex.flatMap { Int(exactly: $0) } ?? activeAudioTrackIndex
+         if let index = lookupIndex, let track = audioTracks.first(where: { $0.id == index }), track.channels > 0 {
+-            if loadedOptions.audioShaping.clamped.stereoSurround, track.channels == 2,
++            let shaping = loadedOptions.audioShaping.clamped
++            if shaping.binaural, track.channels >= 2 { return 2 }
++            if shaping.stereoSurround, track.channels == 2,
+                !track.isAtmos, !track.isDTSX, !["truehd", "dts"].contains(track.codec.lowercased()),
+                ["stereo", "2 channels", "2.0", "fl+fr", ""].contains(track.channelLayout?.lowercased() ?? "") {
+                 return 6
+diff --git a/Sources/AetherEngine/AetherEngine.swift b/Sources/AetherEngine/AetherEngine.swift
+index 0bbd17e8..019b3010 100644
+--- a/Sources/AetherEngine/AetherEngine.swift
++++ b/Sources/AetherEngine/AetherEngine.swift
+@@ -7891,7 +7891,7 @@ public final class AetherEngine: ObservableObject {
+ 
+     /// Qualify a finite muxed TS while the original item is still playing.
+     /// A negative verdict leaves AVPlayer and its rendition selections intact.
+-    public func switchHLSVODSurround(_ enabled: Bool) async throws -> Bool {
++    public func switchHLSVODSurround(_ enabled: Bool, binaural: Bool = false) async throws -> Bool {
+         guard !isLive, loadedOptions.effectiveTimelineOrigin == nil else { return false }
+         let replacement: MediaSource
+         if enabled {
+@@ -7913,12 +7913,12 @@ public final class AetherEngine: ObservableObject {
+             replacement = .url(reader.budgetOriginURL)
+         }
+         let rate = desiredRate
+-        try await reloadAtCurrentPosition(surroundSource: replacement)
++        try await reloadAtCurrentPosition(surroundSource: replacement, binaural: binaural)
+         if let rate { setRate(rate) }
+         return true
+     }
+ 
+-    private func reloadAtCurrentPosition(surroundSource: MediaSource?) async throws {
++    private func reloadAtCurrentPosition(surroundSource: MediaSource?, binaural: Bool = false) async throws {
+         // AE#560: a reload re-opens the source, which can come back with different codecs or a
+         // different program, so the recording ends as a source reset rather than as a session end.
+         // stopInternal's own call further down is then a no-op.
+@@ -8035,6 +8035,7 @@ public final class AetherEngine: ObservableObject {
+                 options.nativeRemoteHLS = true
+             }
+             options.audioShaping.stereoSurround = !options.nativeRemoteHLS
++            options.audioShaping.binaural = !options.nativeRemoteHLS && binaural
+             options.progressiveSegmentDelivery = !options.nativeRemoteHLS
+             try await load(source: surroundSource, startPosition: resume, options: options)
+         } else {
+diff --git a/Sources/AetherEngine/Audio/AudioBridge.swift b/Sources/AetherEngine/Audio/AudioBridge.swift
+index 60028969..0e2a5f4a 100644
+--- a/Sources/AetherEngine/Audio/AudioBridge.swift
++++ b/Sources/AetherEngine/Audio/AudioBridge.swift
+@@ -1,4 +1,5 @@
+ import Foundation
++import os
+ import AetherLibavcodec
+ import AetherLibavutil
+ import AetherLibswresample
+@@ -231,6 +232,7 @@ final class AudioBridge: @unchecked Sendable {
+     /// straight into S16/S32 would be clipped inside libswresample before the limiter ever saw it.
+     private let shaping: AudioShaping
+     private var shapingStage: AudioShapingStage?
++    let binauralActive = OSAllocatedUnfairLock(initialState: false)
+     private var swrOutFmt: AVSampleFormat = AV_SAMPLE_FMT_FLTP
+     /// Width of what the resampler writes: the encoder's, or the source's bed while it goes binaural.
+     private var swrOutChannels: Int32 = 0
+@@ -644,7 +646,7 @@ final class AudioBridge: @unchecked Sendable {
+         swrInput.adopt(layout: &inLayout, format: inFmt, rate: inRate)
+ 
+         if self.shaping.isActive {
+-            let stage = AudioShapingStage(shaping: self.shaping, outputFormat: pcmSampleFmt)
++            let stage = AudioShapingStage(shaping: self.shaping, outputFormat: pcmSampleFmt, binauralActive: binauralActive)
+             shapingStage = stage
+             if !stage.configure(sampleRate: sampleRate, outputLayout: &enc.pointee.ch_layout,
+                                 sourceLayout: &inLayout, emit: nil) {
+diff --git a/Sources/AetherEngine/Audio/AudioDecoder.swift b/Sources/AetherEngine/Audio/AudioDecoder.swift
+index a74fa508..3fb0bc50 100644
+--- a/Sources/AetherEngine/Audio/AudioDecoder.swift
++++ b/Sources/AetherEngine/Audio/AudioDecoder.swift
+@@ -65,6 +65,7 @@ final class AudioDecoder: @unchecked Sendable {
+     /// AE#923. Set before `open`; a change mid-session arrives as a new decoder or a re-anchor.
+     var shaping = AudioShaping()
+     private var shapingStage: AudioShapingStage?
++    let binauralActive = OSAllocatedUnfairLock(initialState: false)
+ 
+     /// Sodalite#242: the track's loudness correction in dB, nil for none. Can change mid-session; the
+     /// processor ramps to the new value over one buffer. Runs ahead of the shaping graph.
+@@ -251,7 +252,7 @@ final class AudioDecoder: @unchecked Sendable {
+         // Binaural alone does nothing for a stereo source, so it gets no stage; one that already has
+         // one keeps it across a layout change.
+         if shaping.isActive(forSourceChannels: frameChannels) || shapingStage != nil {
+-            let stage = shapingStage ?? AudioShapingStage(shaping: shaping, outputFormat: AV_SAMPLE_FMT_FLT)
++            let stage = shapingStage ?? AudioShapingStage(shaping: shaping, outputFormat: AV_SAMPLE_FMT_FLT, binauralActive: binauralActive)
+             shapingStage = stage
+             let hadGraph = stage.hasGraph
+             let hasGraph = stage.configure(sampleRate: sampleRate, outputLayout: &outLayout, sourceLayout: &inLayout) {
+diff --git a/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift b/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift
+index 8a69b7ea..6054c2b8 100644
+--- a/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift
++++ b/Sources/AetherEngine/Audio/Shaping/AudioShaping.swift
+@@ -53,7 +53,7 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+     /// channel becomes a virtual speaker at its own direction (surrounds beside and behind, heights
+     /// above) through Apple's `AUSpatialMixer` with a generic or, where the system offers one, the
+     /// listener's personalized HRTF, and no head tracking. The output is two-channel PCM that any
+-    /// headphones play, wired or Bluetooth. A mono or stereo source is left as it is. With a
++    /// headphones play, wired or Bluetooth. Mono is unchanged. Stereo needs an explicit stereoSurround request. With a
+     /// `maxChannels` of 1 the cap wins and the output stays mono.
+     ///
+     /// On its own it does not take TrueHD Atmos and DTS:X off the object render: with
+@@ -61,7 +61,7 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+     /// binaural. Any other shaping field active next to it does, as before.
+     public var binaural: Bool
+ 
+-    /// Matrix upmix for declared stereo sources on surround-capable routes.
++    /// Matrix upmix for declared stereo sources. With binaural, 5.1 is only the virtual speaker bed.
+     public var stereoSurround: Bool
+ 
+     public init(maxChannels: Int? = nil, dialogueGainDB: Double = 0, compressor: Compressor? = nil,
+@@ -151,7 +151,8 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+                          t.isFinite ? min(max(t, Self.loudnessTargetRange.lowerBound), Self.loudnessTargetRange.upperBound) : nil },
+                      lfeMixDB: lfeMixDB.flatMap { db in
+                          db.isFinite ? min(max(db, Self.lfeMixRange.lowerBound), Self.lfeMixRange.upperBound) : nil },
+-                     binaural: binaural, stereoSurround: stereoSurround && !binaural && (maxChannels ?? 8) >= 6)
++                     binaural: binaural,
++                     stereoSurround: stereoSurround && (maxChannels ?? 8) >= (binaural ? 2 : 6))
+     }
+ 
+     /// Whether this value asks for anything at all. An inactive value leaves every route as it was.
+@@ -202,6 +203,8 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+         let stereoMask = (UInt64(1) << AV_CHAN_FRONT_LEFT.rawValue) | (UInt64(1) << AV_CHAN_FRONT_RIGHT.rawValue)
+         let pair = p.ch_layout.order == AV_CHANNEL_ORDER_UNSPEC
+             || (p.ch_layout.order == AV_CHANNEL_ORDER_NATIVE && p.ch_layout.u.mask == stereoMask)
++        // The combined headphone request needs an identified source before taking over the audio.
++        if p.ch_layout.nb_channels <= 0 { result.binaural = false }
+         result.stereoSurround = pair && p.ch_layout.nb_channels == 2
+             && !(p.codec_id == AV_CODEC_ID_EAC3 && p.profile == 30)
+             && p.codec_id != AV_CODEC_ID_TRUEHD && p.codec_id != AV_CODEC_ID_DTS
+@@ -212,14 +215,16 @@ public struct AudioShaping: Sendable, Equatable, Hashable {
+     /// is no cap, as in `isActive`: it never folds a 7.1.4 or 9.1.6 bed.
+     func outputChannels(forSource sourceChannels: Int32) -> Int32 {
+         let c = clamped
+-        if c.stereoSurround && sourceChannels == 2 { return 6 }
++        if c.stereoSurround && sourceChannels == 2 { return c.binaural ? 2 : 6 }
+         let capped = c.maxChannels.flatMap { $0 < 8 ? min(sourceChannels, Int32($0)) : nil } ?? sourceChannels
+         return c.binaural && capped > 2 ? 2 : capped
+     }
+ 
+     /// Whether a source of `sourceChannels` is rendered binaurally rather than folded.
+     func rendersBinaural(sourceChannels: Int32) -> Bool {
+-        clamped.binaural && sourceChannels > 2 && outputChannels(forSource: sourceChannels) == 2
++        let c = clamped
++        return c.binaural && (sourceChannels > 2 || (sourceChannels == 2 && c.stereoSurround))
++            && outputChannels(forSource: sourceChannels) == 2
+     }
+ 
+     /// Linear gain the dialogue gets.
+diff --git a/Sources/AetherEngine/Audio/Shaping/AudioShapingStage.swift b/Sources/AetherEngine/Audio/Shaping/AudioShapingStage.swift
+index b79229f8..eda6391b 100644
+--- a/Sources/AetherEngine/Audio/Shaping/AudioShapingStage.swift
++++ b/Sources/AetherEngine/Audio/Shaping/AudioShapingStage.swift
+@@ -1,4 +1,5 @@
+ import Foundation
++import os
+ import AetherLibavutil
+ import AetherLibswresample
+ 
+@@ -32,10 +33,15 @@ final class AudioShapingStage {
+     /// The layout `renderer` was built for; empty without one.
+     private var rendererLayout = AVChannelLayout()
+     private var upmixer: StereoSurroundUpmixer?
++    private var upmixed: [Float] = []
+     private var rendered: [Float] = []
++    // A host can distinguish a successful render from a request, a rejected bed and an ordinary fold.
++    let binauralActive: OSAllocatedUnfairLock<Bool>
+     private var mismatchLogged = false
+ 
+-    init(shaping: AudioShaping, outputFormat: AVSampleFormat) {
++    init(shaping: AudioShaping, outputFormat: AVSampleFormat,
++         binauralActive: OSAllocatedUnfairLock<Bool> = .init(initialState: false)) {
++        self.binauralActive = binauralActive
+         self.shaping = shaping.clamped
+         self.outputFormat = outputFormat
+     }
+@@ -75,7 +81,12 @@ final class AudioShapingStage {
+             av_channel_layout_copy(&layout, output)
+             return
+         }
+-        Self.binauralBed(for: source, into: &layout)
++        if shaping.stereoSurround, source.pointee.nb_channels == 2 {
++            // The resampler still supplies LR. Only the spatial mixer sees the virtual 5.1 bed.
++            av_channel_layout_default(&layout, 6)
++        } else {
++            Self.binauralBed(for: source, into: &layout)
++        }
+     }
+ 
+     static func rendersBinaural(shaping: AudioShaping, source: UnsafePointer<AVChannelLayout>,
+@@ -106,6 +117,7 @@ final class AudioShapingStage {
+         defer { av_channel_layout_uninit(&bed) }
+         wantedBed(source: source, output: output, into: &bed)
+         guard av_channel_layout_compare(&bed, output) != 0 else {
++            if renderer != nil { binauralActive.withLock { $0 = false } }
+             renderer = nil
+             av_channel_layout_uninit(&rendererLayout)
+             return
+@@ -113,6 +125,7 @@ final class AudioShapingStage {
+         if let current = renderer, current.sampleRate == rate,
+            av_channel_layout_compare(&rendererLayout, &bed) == 0 { return }
+         let next = BinauralRenderer.labels(for: &bed).flatMap { BinauralRenderer(labels: $0, sampleRate: rate) }
++        binauralActive.withLock { $0 = false }
+         renderer = next
+         av_channel_layout_uninit(&rendererLayout)
+         if next != nil { av_channel_layout_copy(&rendererLayout, &bed) }
+@@ -164,10 +177,11 @@ final class AudioShapingStage {
+         defer {
+             syncRenderer(sampleRate: sampleRate, source: sourceLayout, output: &outputLayout)
+             if shaping.stereoSurround, graph != nil, sourceLayout.pointee.nb_channels == 2,
+-               outputLayout.nb_channels == 6, sampleRate > 0 {
++               sampleRate > 0, outputLayout.nb_channels == 6 || renderer?.inputChannels == 6 {
+                 if upmixer?.sampleRate != sampleRate {
+                     upmixer = StereoSurroundUpmixer(sampleRate: sampleRate)
+-                    EngineLog.emit("[AudioShaping] stereo surround 2 -> 6 at \(sampleRate) Hz", category: .session)
++                    EngineLog.emit("[AudioShaping] stereo surround 2 -> 6 at \(sampleRate) Hz, binaural=\(renderer != nil)",
++                                   category: .session)
+                 }
+             } else {
+                 upmixer = nil
+@@ -203,10 +217,15 @@ final class AudioShapingStage {
+     func process(_ samples: UnsafePointer<Float>, frames: Int, channels: Int, pts: Int64?, emit: Emit) {
+         guard let graph else { return }
+         if let upmixer, channels == 2 {
+-            if rendered.count < frames * 6 { rendered = [Float](repeating: 0, count: frames * 6) }
+-            rendered.withUnsafeMutableBufferPointer { out in
+-                upmixer.process(samples, frames: frames, into: out.baseAddress!)
+-                graph.process(UnsafePointer(out.baseAddress!), frames: frames, pts: pts, emit: emit)
++            if upmixed.count < frames * 6 { upmixed = [Float](repeating: 0, count: frames * 6) }
++            upmixed.withUnsafeMutableBufferPointer { out in
++                guard let bed = out.baseAddress else { return }
++                upmixer.process(samples, frames: frames, into: bed)
++                if let renderer {
++                    render(bed, frames: frames, renderer: renderer, graph: graph, pts: pts, emit: emit)
++                } else {
++                    graph.process(UnsafePointer(bed), frames: frames, pts: pts, emit: emit)
++                }
+             }
+             return
+         }
+@@ -222,9 +241,17 @@ final class AudioShapingStage {
+             graph.process(samples, frames: frames, pts: pts, emit: emit)
+             return
+         }
++        render(samples, frames: frames, renderer: renderer, graph: graph, pts: pts, emit: emit)
++    }
++
++    private func render(_ samples: UnsafePointer<Float>, frames: Int, renderer: BinauralRenderer,
++                        graph: AudioShapingGraph, pts: Int64?, emit: Emit) {
++        guard frames > 0 else { return }
+         if rendered.count < frames * 2 { rendered = [Float](repeating: 0, count: frames * 2) }
+         rendered.withUnsafeMutableBufferPointer { out in
+             renderer.render(.interleaved(samples), frames: frames, into: out.baseAddress!)
++            let success = renderer.lastRenderSucceeded
++            binauralActive.withLock { $0 = success }
+             graph.process(UnsafePointer(out.baseAddress!), frames: frames, pts: pts, emit: emit)
+         }
+     }
+@@ -234,6 +261,7 @@ final class AudioShapingStage {
+     func reset() {
+         graph?.reset()
+         renderer?.reset()
++        binauralActive.withLock { $0 = false }
+         if upmixer != nil { upmixer = StereoSurroundUpmixer(sampleRate: sampleRate) }
+     }
+ }
+diff --git a/Sources/AetherEngine/Audio/Shaping/BinauralRenderer.swift b/Sources/AetherEngine/Audio/Shaping/BinauralRenderer.swift
+index 6e57d5eb..314de779 100644
+--- a/Sources/AetherEngine/Audio/Shaping/BinauralRenderer.swift
++++ b/Sources/AetherEngine/Audio/Shaping/BinauralRenderer.swift
+@@ -217,8 +217,12 @@ final class BinauralRenderer {
+                                     layout, UInt32(size)) == noErr
+     }
+ 
++    private(set) var lastRenderSucceeded = false
++    private var reportedFailure = false
++
+     /// Renders `frames` frames into `output`, interleaved stereo (2 × `frames` floats).
+     func render(_ input: Input, frames: Int, into output: UnsafeMutablePointer<Float>) {
++        lastRenderSucceeded = frames > 0
+         var done = 0
+         while done < frames {
+             let slice = min(Self.maxFramesPerSlice, frames - done)
+@@ -239,6 +243,11 @@ final class BinauralRenderer {
+                     out[f * 2 + 1] = right[f] * gain
+                 }
+             } else {
++                if !reportedFailure {
++                    reportedFailure = true
++                    EngineLog.emit("[AudioShaping] spatial mixer render failed: \(status)", category: .session)
++                }
++                lastRenderSucceeded = false
+                 out.update(repeating: 0, count: slice * 2)
+             }
+             done += slice
+@@ -250,6 +259,7 @@ final class BinauralRenderer {
+     func reset() {
+         AudioUnitReset(unit, kAudioUnitScope_Global, 0)
+         sampleTime = 0
++        lastRenderSucceeded = false
+     }
+ 
+     private func supply(frames: Int, into ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
+diff --git a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
+index 65cc5138..8987a04a 100644
+--- a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
++++ b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
+@@ -346,6 +346,10 @@ final class SoftwarePlaybackHost {
+     private var videoDecoder: any VideoDecodingPipeline
+     private var audioDecoder: (any SoftwareAudioProducing)?
+     /// What the object renderer is doing on this host; nil unless TrueHD Atmos or DTS:X is rendered.
++    var binauralActive: Bool {
++        if case .binauralBed = audioRoute { return true }
++        return (audioDecoder as? AudioDecoder)?.binauralActive.withLock { $0 } == true
++    }
+     var objectAudioActivity: ObjectAudioActivity? { audioDecoder?.objectAudioActivity }
+     /// How this session's audio reaches the renderer (`SoftwareAtmosRoute`), for the logs and the tests.
+     private(set) var audioRoute: SoftwareAtmosRoute = .pcm
+diff --git a/Sources/AetherEngine/Video/HLSVideoEngine+SpatialAudio.swift b/Sources/AetherEngine/Video/HLSVideoEngine+SpatialAudio.swift
+index 2af0bac6..28539484 100644
+--- a/Sources/AetherEngine/Video/HLSVideoEngine+SpatialAudio.swift
++++ b/Sources/AetherEngine/Video/HLSVideoEngine+SpatialAudio.swift
+@@ -364,6 +364,8 @@ extension HLSVideoEngine {
+                 return nil
+                 #endif
+             }
++            // The stereo upmixer has no job on a rendered object bed.
++            let audioShaping = self.audioShaping.forStream(audioStream.pointee.codecpar)
+             bridge = try SpatialAudioBridge(
+                 srcTimeBase: audioStream.pointee.time_base, layout: layout, decoder: decoder,
+                 format: objectAudioRendering.bedFormat(routeFormat: SpatialBedFormat.forCurrentRoute()) ?? .apac,
+diff --git a/Sources/AetherEngine/Video/HLSVideoEngine.swift b/Sources/AetherEngine/Video/HLSVideoEngine.swift
+index 8fe8b36c..59c6d1a9 100644
+--- a/Sources/AetherEngine/Video/HLSVideoEngine.swift
++++ b/Sources/AetherEngine/Video/HLSVideoEngine.swift
+@@ -3787,6 +3787,14 @@ public final class HLSVideoEngine: @unchecked Sendable {
+ 
+     var audioBridgeLiveBytes: Int { subsystemSnapshot().audioBridge?.liveBytes.totalBytes ?? 0 }
+     var audioBridgeOutputBytesLifetime: Int64 { subsystemSnapshot().audioBridge?.outputBytesLifetime ?? 0 }
++    var binauralActive: Bool {
++        let bridge = subsystemSnapshot().audioBridge
++        #if TrueHDObjectAudio || DTSXObjectAudio
++        if #available(macOS 26, iOS 26, tvOS 26, visionOS 26, *),
++           let spatial = bridge as? SpatialAudioBridge { return spatial.binaural }
++        #endif
++        return (bridge as? AudioBridge)?.binauralActive.withLock { $0 } == true
++    }
+     var objectAudioActivity: ObjectAudioActivity? { subsystemSnapshot().audioBridge?.objectAudioActivity }
+     var lastAVGapMs: Double { subsystemSnapshot().producer?.lastAVGapMs ?? 0 }
+ 
+diff --git a/Tests/AetherEngineTests/BinauralShapingTests.swift b/Tests/AetherEngineTests/BinauralShapingTests.swift
+index 1e71d3e9..5653b202 100644
+--- a/Tests/AetherEngineTests/BinauralShapingTests.swift
++++ b/Tests/AetherEngineTests/BinauralShapingTests.swift
+@@ -59,6 +59,84 @@ struct BinauralShapingTests {
+         #expect(bed.nb_channels == 2, "no renderer, so swr folds instead of writing a bed nothing takes (graph: \(hasGraph))")
+     }
+ 
++    @Test("headphone surround keeps a two-channel link and preserves source eligibility")
++    func headphoneGate() {
++        let phones = AudioShaping(binaural: true, stereoSurround: true).clamped
++        #expect(phones.stereoSurround && phones.binaural)
++        #expect(phones.isActive(forSourceChannels: 2))
++        #expect(!phones.isActive(forSourceChannels: 1))
++        #expect(phones.rendersBinaural(sourceChannels: 2))
++        #expect(phones.outputChannels(forSource: 2) == 2)
++        #expect(phones.outputChannels(forSource: 6) == 2)
++        #expect(!AudioShaping(maxChannels: 1, binaural: true, stereoSurround: true).clamped.stereoSurround)
++        var p = AVCodecParameters()
++        #expect(!phones.forStream(&p).isActive)
++        p.ch_layout = layout("1.1")
++        #expect(!phones.forStream(&p).isActive(forSourceChannels: 2))
++        av_channel_layout_uninit(&p.ch_layout)
++        p.ch_layout = layout("5.1")
++        p.codec_id = AV_CODEC_ID_TRUEHD
++        #expect(phones.forStream(&p).isBinauralOnly)
++        av_channel_layout_uninit(&p.ch_layout)
++    }
++
++    @Test("the two PCM paths spatialize hard-panned stereo and do not upmix a discrete surround")
++    func headphonePipelines() throws {
++        let phones = AudioShaping(binaural: true, stereoSurround: true)
++        for n in [2, 6] {
++            let active = n == 2 ? 0 : 4
++            let bridge = try bridged(phones, active: active, channels: n)
++            let decoder = try decoded(phones, active: active, channels: n)
++            #expect(bridge.codec == AV_CODEC_ID_FLAC)
++            for output in [bridge, decoder] {
++                #expect(output.channels == 2)
++                #expect(output.left > 0.02 && output.right > 0.005)
++                #expect(output.left > output.right)
++            }
++        }
++    }
++
++    @Test("virtual 5.1 stays internal, with sample-aligned stereo through slicing and reset", arguments: [44100, 48000])
++    func virtualBed(rate: Int32) throws {
++        var stereo = layout("stereo"), five = layout("5.1"), bed = AVChannelLayout()
++        defer { for case var l in [stereo, five, bed] { av_channel_layout_uninit(&l) } }
++        let stage = AudioShapingStage(shaping: AudioShaping(binaural: true, stereoSurround: true),
++                                      outputFormat: AV_SAMPLE_FMT_FLT)
++        try #require(stage.configure(sampleRate: rate, outputLayout: &stereo, sourceLayout: &stereo, emit: nil))
++        #expect(stage.renderer?.inputChannels == 6)
++        stage.resamplerLayout(source: &stereo, output: &stereo, into: &bed)
++        #expect(bed.nb_channels == 2)
++        let frames = 12017
++        var input = [Float](repeating: 0, count: 2 * frames)
++        for i in 0..<frames {
++            input[2*i] = Float(0.75 * sin(Double(i) * 0.13))
++            input[2*i + 1] = Float(0.65 * cos(Double(i) * 0.22))
++        }
++        for pass in 0...1 {
++            var audio: [Float] = []
++            let collect: AudioShapingStage.Emit = { planes, n, pts in
++                #expect(pts == Int64(123 + audio.count / 2))
++                let out = planes[0]!.assumingMemoryBound(to: Float.self)
++                audio.append(contentsOf: UnsafeBufferPointer(start: out, count: n * 2))
++            }
++            #expect(!stage.binauralActive.withLock { $0 })
++            input.withUnsafeBufferPointer { buf in
++                stage.process(buf.baseAddress!, frames: frames, channels: 2, pts: 123, emit: collect)
++            }
++            stage.drain(emit: collect)
++            #expect(stage.binauralActive.withLock { $0 })
++            #expect(audio.count == 2 * frames)
++            #expect(audio.allSatisfy { $0.isFinite && abs($0) <= 1 })
++            let peak = audio.map { abs($0) }.max() ?? -1
++            if pass == 0 { #expect(peak > 0.1) } else { #expect(peak < 0.0001) }
++            stage.reset()
++            input = [Float](repeating: 0, count: 2 * frames)
++        }
++        stage.configure(sampleRate: rate, outputLayout: &stereo, sourceLayout: &five, emit: nil)
++        stage.resamplerLayout(source: &five, output: &stereo, into: &bed)
++        #expect(bed.nb_channels == 6)
++    }
++
+     // MARK: - The stage
+ 
+     private func layout(_ name: String) -> AVChannelLayout {
+@@ -144,9 +222,9 @@ struct BinauralShapingTests {
+         return sqrt(body.reduce(0) { $0 + Double($1 * $1) } / Double(max(body.count, 1)))
+     }
+ 
+-    private func bridged(_ shaping: AudioShaping, active: Int) throws -> Output {
++    private func bridged(_ shaping: AudioShaping, active: Int, channels: Int = 6) throws -> Output {
+         var out = Output(codec: AV_CODEC_ID_NONE, channels: 0, left: 0, right: 0)
+-        try withAudioStream(makeWAV(active: active)) { stream, packets in
++        try withAudioStream(makeWAV(active: active, channels: channels)) { stream, packets in
+             let bridge = try AudioBridge(srcCodecpar: stream.pointee.codecpar, srcTimeBase: stream.pointee.time_base,
+                                          mode: .surroundCompat, shaping: shaping)
+             defer { bridge.close() }
+@@ -190,9 +268,9 @@ struct BinauralShapingTests {
+         return out
+     }
+ 
+-    private func decoded(_ shaping: AudioShaping, active: Int) throws -> Output {
++    private func decoded(_ shaping: AudioShaping, active: Int, channels: Int = 6) throws -> Output {
+         var out = Output(codec: AV_CODEC_ID_NONE, channels: 0, left: 0, right: 0)
+-        try withAudioStream(makeWAV(active: active)) { stream, packets in
++        try withAudioStream(makeWAV(active: active, channels: channels)) { stream, packets in
+             let decoder = AudioDecoder()
+             decoder.shaping = shaping
+             try decoder.open(stream: stream)

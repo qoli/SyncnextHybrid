@@ -47,6 +47,8 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
     public let objectAudioRendering: HybridObjectAudioRendering
     /// Request matrix surround for stereo on an eligible output route.
     public let stereoSurround: Bool
+    /// Render multichannel or matrix-expanded stereo as two ear signals. Takes priority over speakers.
+    public let headphoneSpatialAudio: Bool
     /// Requests Profile 7 FEL composition; Aether owns effective media routing.
     public let preferDualLayerDolbyVision: Bool
 
@@ -68,6 +70,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
         preferredForwardBufferDuration: TimeInterval = HybridVODBufferDuration.defaultSeconds,
         objectAudioRendering: HybridObjectAudioRendering = .off,
         stereoSurround: Bool = false,
+        headphoneSpatialAudio: Bool = false,
         preferDualLayerDolbyVision: Bool = false,
         initialAudioTrackID: Int32? = nil
     ) throws {
@@ -89,13 +92,15 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
         self.preferredForwardBufferDuration = preferredForwardBufferDuration
         self.objectAudioRendering = objectAudioRendering
         self.stereoSurround = stereoSurround
+        self.headphoneSpatialAudio = headphoneSpatialAudio
         self.preferDualLayerDolbyVision = preferDualLayerDolbyVision
     }
 
     /// Rebinds the same item without dropping its playback options or subtitles.
     public func replacingSource(
         url: URL, httpHeaders: [String: String], initialPosition: Double,
-        initialAudioTrackID: Int32? = nil, stereoSurround: Bool? = nil
+        initialAudioTrackID: Int32? = nil, stereoSurround: Bool? = nil,
+        headphoneSpatialAudio: Bool? = nil
     ) throws -> Self {
         var replacement = try Self(
             url: url, httpHeaders: httpHeaders,
@@ -107,6 +112,7 @@ public struct HybridPlaybackRequest: Sendable, Equatable {
             preferredForwardBufferDuration: preferredForwardBufferDuration,
             objectAudioRendering: objectAudioRendering,
             stereoSurround: stereoSurround ?? self.stereoSurround,
+            headphoneSpatialAudio: headphoneSpatialAudio ?? self.headphoneSpatialAudio,
             preferDualLayerDolbyVision: preferDualLayerDolbyVision,
             initialAudioTrackID: initialAudioTrackID ?? self.initialAudioTrackID
         )

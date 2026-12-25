@@ -592,7 +592,10 @@ struct HybridPlaybackPlan {
             autoplay: false
         )
         options.objectAudioRendering = request.objectAudioRendering
-        options.audioShaping.stereoSurround = request.stereoSurround && !options.isLive
+        if !options.isLive {
+            HybridSurroundMode(stereoSurround: request.stereoSurround, headphoneSpatialAudio: request.headphoneSpatialAudio)
+                .apply(to: &options.audioShaping)
+        }
         options.preferDualLayerDolbyVision = request.preferDualLayerDolbyVision
         options.progressiveSegmentDelivery = !options.isLive && !options.nativeRemoteHLS
         #if DEBUG
