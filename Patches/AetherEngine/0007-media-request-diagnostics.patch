@@ -1,5 +1,5 @@
 diff --git a/Sources/AetherEngine/Demuxer/AVIOReader+ForwardOnly.swift b/Sources/AetherEngine/Demuxer/AVIOReader+ForwardOnly.swift
-index 4d261f61..19809cc7 100644
+index 62b76dd5..4ed88c26 100644
 --- a/Sources/AetherEngine/Demuxer/AVIOReader+ForwardOnly.swift
 +++ b/Sources/AetherEngine/Demuxer/AVIOReader+ForwardOnly.swift
 @@ -5,6 +5,10 @@ import AetherLibavutil
@@ -13,7 +13,7 @@ index 4d261f61..19809cc7 100644
      // MARK: - Streaming Read (sequential GET)
  
      func readStreaming(into buf: UnsafeMutablePointer<UInt8>, size: Int32) -> Int32 {
-@@ -131,6 +135,7 @@ extension AVIOReader {
+@@ -154,6 +158,7 @@ extension AVIOReader {
  
          let delegate = StreamingDelegate(
              diagnosticContext: diagnosticContext,
@@ -21,7 +21,7 @@ index 4d261f61..19809cc7 100644
              extraHeaders: headers(for: request.url),
              onResponse: { [weak self] response in
                  // Advisory length for the EOF/EIO distinction; -1 (chunked / unknown) leaves the
-@@ -233,8 +238,12 @@ extension AVIOReader {
+@@ -273,8 +278,12 @@ extension AVIOReader {
          streamingTask = task
          streamLock.unlock()
  
@@ -35,7 +35,7 @@ index 4d261f61..19809cc7 100644
  
          #if DEBUG
          EngineLog.emit("[AVIOReader] Streaming started: \(url.lastPathComponent)", category: .demux)
-@@ -256,6 +265,7 @@ extension AVIOReader {
+@@ -296,6 +305,7 @@ extension AVIOReader {
  // MARK: - Streaming Delegate
  
  private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
@@ -43,7 +43,7 @@ index 4d261f61..19809cc7 100644
      let onData: @Sendable (Data) -> Void
      let onComplete: @Sendable (Error?) -> Void
      /// Response hook (advisory Content-Length capture on the sequential-origin path).
-@@ -268,12 +278,14 @@ private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDel
+@@ -308,12 +318,14 @@ private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDel
  
      init(
          diagnosticContext: SourceNetworkDiagnostics.Context?,
@@ -58,7 +58,7 @@ index 4d261f61..19809cc7 100644
          self.onResponse = onResponse
          self.onRefused = onRefused
          self.onData = onData
-@@ -297,6 +309,7 @@ private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDel
+@@ -337,6 +349,7 @@ private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDel
          // Hang up at the header so the error page never enters the stream buffer, where FFmpeg
          // would probe it as container bytes and report "Invalid data found when processing
          // input" for what was a refusal (#378).
@@ -66,7 +66,7 @@ index 4d261f61..19809cc7 100644
          if let http = response as? HTTPURLResponse, http.statusCode != 200, http.statusCode != 206 {
              onRefused?(http.statusCode, dataTask.currentRequest?.url ?? http.url)
              completionHandler(.cancel)
-@@ -307,10 +320,12 @@ private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDel
+@@ -347,10 +360,12 @@ private final class StreamingDelegate: EngineTLS.TaskDelegate, URLSessionDataDel
      }
  
      func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -80,10 +80,10 @@ index 4d261f61..19809cc7 100644
          #if DEBUG
          if let error {
 diff --git a/Sources/AetherEngine/Demuxer/AVIOReader.swift b/Sources/AetherEngine/Demuxer/AVIOReader.swift
-index de9c12e2..327ec793 100644
+index 6d7f35f2..92363c08 100644
 --- a/Sources/AetherEngine/Demuxer/AVIOReader.swift
 +++ b/Sources/AetherEngine/Demuxer/AVIOReader.swift
-@@ -2598,6 +2598,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+@@ -2722,6 +2722,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
          streamingTaskSuspended = false
          streamLock.unlock()
          if wasSuspended { sTask?.resume() }
@@ -91,15 +91,15 @@ index de9c12e2..327ec793 100644
          sTask?.cancel()
          winCond.lock()
          connGeneration &+= 1
-@@ -2672,6 +2673,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+@@ -2859,6 +2860,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
          if wasSuspended { sTask?.resume() }
          streamDataReady.signal()
          // Covers a close() without prior markClosed().
 +        cancelStreamingRequestTrace(sTask)
          sTask?.cancel()
          sSession?.invalidateAndCancel()
- 
-@@ -4838,6 +4840,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+         if let streamingClaim { sourceByteStore?.release(streamingClaim) }
+@@ -5298,6 +5300,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                  extraHeaders: headers(for: request.url ?? requestURLForBudget),
                  userAgent: nil,
                  label: label,
@@ -107,7 +107,7 @@ index de9c12e2..327ec793 100644
                  generation: generation,
                  ticket: ticket,
                  delegate: self
-@@ -4849,7 +4852,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+@@ -5309,7 +5312,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                  generation: generation,
                  extraHeaders: headers(for: request.url),
                  ticket: ticket,
@@ -117,7 +117,7 @@ index de9c12e2..327ec793 100644
              )
              let task = (persistentRequestSession ?? sharedSessions.persistent.session).dataTask(with: request)
              task.delegate = delegate
-@@ -6248,6 +6252,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+@@ -6871,6 +6875,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
  
          let delegate = ChunkFetchDelegate(extraHeaders: headers(for: request.url),
                                            bodyLimit: Self.expectedBodyBytes(for: request), diagnosticContext: diagnosticContext)
@@ -128,7 +128,7 @@ index de9c12e2..327ec793 100644
          let task = (probeRequestSession ?? session ?? sharedSessions.chunk.session).dataTask(with: request)
          task.delegate = delegate
          delegate.onBodyReserve = { [weak self] reserve in
-@@ -6264,6 +6272,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+@@ -6887,6 +6895,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
          delegate.onResolved = { [weak self] resolved in
              self?.recordResolvedURL(resolved)
          }
@@ -136,7 +136,7 @@ index de9c12e2..327ec793 100644
          task.resume()
  
          // Poll for close / read-interrupt / read-deadline so a superseded or torn-down read
-@@ -6279,6 +6288,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
+@@ -6902,6 +6911,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
              }
          )
          guard outcome == .signaled else {
@@ -144,7 +144,7 @@ index de9c12e2..327ec793 100644
              task.cancel()
              finishCancelledProbeRequest(semaphore)
              throw AVIOReaderError.requestTimeout
-@@ -6702,8 +6712,14 @@ protocol PersistentTransfer: AnyObject {
+@@ -7395,8 +7405,14 @@ protocol PersistentTransfer: AnyObject {
  }
  
  extension URLSessionDataTask: PersistentTransfer {
@@ -161,7 +161,7 @@ index de9c12e2..327ec793 100644
      /// The ticket lives on the delegate because the delegate's lifetime IS the task's; see the
      /// note on `PersistentReadDelegate.ticket`.
      func releaseOriginTicket() { (delegate as? PersistentReadDelegate)?.releaseTicket() }
-@@ -6711,6 +6727,7 @@ extension URLSessionDataTask: PersistentTransfer {
+@@ -7404,6 +7420,7 @@ extension URLSessionDataTask: PersistentTransfer {
  }
  
  private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
@@ -169,7 +169,7 @@ index de9c12e2..327ec793 100644
      weak var reader: AVIOReader?
      let generation: Int
      /// #377: the origin slot this connection occupies, held here because the delegate's lifetime
-@@ -6723,7 +6740,8 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
+@@ -7416,7 +7433,8 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
      private let originURL: URL
  
      init(reader: AVIOReader, diagnosticContext: SourceNetworkDiagnostics.Context?, generation: Int, extraHeaders: [String: String],
@@ -179,7 +179,7 @@ index de9c12e2..327ec793 100644
          self.reader = reader
          self.generation = generation
          self.ticket = ticket
-@@ -6762,6 +6780,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
+@@ -7455,6 +7473,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
              completionHandler(.cancel)
              return
          }
@@ -187,7 +187,7 @@ index de9c12e2..327ec793 100644
          // #377: unconditional, and the 2xx gate for pinning moved into the reader with the comment
          // that explains it. A refused response has a host too, and after a pin drop that host is
          // the whole question (source, the dropped target minted again, or a fresh one).
-@@ -6777,6 +6796,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
+@@ -7470,6 +7489,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
          dataTask: URLSessionDataTask,
          didReceive data: Data
      ) {
@@ -195,7 +195,7 @@ index de9c12e2..327ec793 100644
          reader?.appendPersistentData(data, generation: generation)
      }
  
-@@ -6786,6 +6806,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
+@@ -7479,6 +7499,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
          didCompleteWithError error: Error?
      ) {
          sourceTrace?.completed(task: task, error: error)
@@ -203,7 +203,7 @@ index de9c12e2..327ec793 100644
          releaseTicket()
          reader?.persistentConnectionEnded(error: error, generation: generation)
      }
-@@ -6816,6 +6837,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
+@@ -7509,6 +7530,7 @@ private final class PersistentReadDelegate: EngineTLS.TaskDelegate, URLSessionDa
  /// dispatch_data is released per delivery. @unchecked Sendable: ownership
  /// via semaphore ensures no concurrent access to mutable fields.
  private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
@@ -211,7 +211,7 @@ index de9c12e2..327ec793 100644
      /// Most this fetch will ever buffer, nil when the request is open-ended (#255). Derived from
      /// the request, never from the response: a declared length is the origin's claim about the
      /// whole source, not about this body.
-@@ -6849,6 +6871,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
+@@ -7542,6 +7564,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
          sourceTrace?.response(task: dataTask, response: response)
          self.response = response
          if let http = response as? HTTPURLResponse {
@@ -219,7 +219,7 @@ index de9c12e2..327ec793 100644
              let reserve = AVIOReader.bodyReservation(
                  declaredLength: http.expectedContentLength, limit: bodyLimit)
              onBodyReserve?(reserve)
-@@ -6868,6 +6891,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
+@@ -7561,6 +7584,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
          didReceive data: Data
      ) {
          var count = data.count
@@ -227,7 +227,7 @@ index de9c12e2..327ec793 100644
          var overshoot = false
          if let bodyLimit {
              // Past what the request asked for means the origin ignored the Range and is streaming
-@@ -6894,6 +6918,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
+@@ -7587,6 +7611,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
          }
          if overshoot {
              truncated = true
@@ -235,7 +235,7 @@ index de9c12e2..327ec793 100644
              dataTask.cancel()
          }
      }
-@@ -6905,6 +6930,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
+@@ -7598,6 +7623,7 @@ private final class ChunkFetchDelegate: EngineTLS.TaskDelegate, URLSessionDataDe
      ) {
          sourceTrace?.completed(task: task, error: error)
          self.error = error

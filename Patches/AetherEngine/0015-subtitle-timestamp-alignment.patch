@@ -1,5 +1,5 @@
 diff --git a/CHANGELOG.md b/CHANGELOG.md
-index c73d346b..e4ba3ed1 100644
+index 1466704e..83551091 100644
 --- a/CHANGELOG.md
 +++ b/CHANGELOG.md
 @@ -10,7 +10,10 @@ the public-API contract.
@@ -12,13 +12,13 @@ index c73d346b..e4ba3ed1 100644
 +  changing selection, decoding subtitle pictures or opening another media reader.
 +  Prepared text sidecars accept a local `timeOffsetSeconds`, preserved on reselection.
  
- ## [7.84.0] - 2026-12-18
+ ## [7.87.0] - 2026-12-26
  
 diff --git a/Sources/AetherEngine/AetherEngine+Subtitles.swift b/Sources/AetherEngine/AetherEngine+Subtitles.swift
-index aac4cc90..26ff6b1d 100644
+index c166bf98..bc9b6c6c 100644
 --- a/Sources/AetherEngine/AetherEngine+Subtitles.swift
 +++ b/Sources/AetherEngine/AetherEngine+Subtitles.swift
-@@ -1961,7 +1961,7 @@ extension AetherEngine {
+@@ -1971,7 +1971,7 @@ extension AetherEngine {
                      preserveASSMarkup: preserveASS,
                      sourceStreamIndex: sourceStreamIndex, preparationPolicy: preparationPolicy,
                      keepsBitmapPackets: true, formatHint: formatHint, language: language
@@ -27,7 +27,7 @@ index aac4cc90..26ff6b1d 100644
              } catch {
                  EngineLog.emit("[AetherEngine] sidecar decode failed: \(error)", category: .engine)
                  await MainActor.run {
-@@ -2087,6 +2087,7 @@ extension AetherEngine {
+@@ -2097,6 +2097,7 @@ extension AetherEngine {
                      url: url, httpHeaders: effectiveHeaders, preserveASSMarkup: preserveASS,
                      sourceStreamIndex: sourceStreamIndex, preparationPolicy: preparationPolicy,
                      keepsBitmapPackets: true, formatHint: formatHint, language: language)
@@ -368,17 +368,17 @@ index 487f269e..53897470 100644
          let engine = try player()
          let url = try file(text)
 diff --git a/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift b/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift
-index 42724a1c..8b253ba0 100644
+index cdcb7314..c50a0439 100644
 --- a/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift
 +++ b/Tests/AetherEngineTests/PublicAPIDocumentationTests.swift
-@@ -44,6 +44,7 @@ final class PublicAPIDocumentationTests: XCTestCase {
+@@ -45,6 +45,7 @@ final class PublicAPIDocumentationTests: XCTestCase {
          "IO/IOReader.swift",
          "IO/HLSIngest/HLSIngestError.swift",
          "Subtitles/ExternalSubtitleTrack.swift",
 +        "Subtitles/SubtitleTimestampSample.swift",
          "Subtitles/NativeSubtitleCueStore.swift",
+         "Subtitles/SubtitleFrameOverlay.swift",
          "Disc/DiscMetadata.swift",
-         "Native/NativeLegibleDeselectPin.swift",
 diff --git a/Tests/AetherEngineTests/SubtitleTimestampHistoryTests.swift b/Tests/AetherEngineTests/SubtitleTimestampHistoryTests.swift
 new file mode 100644
 index 00000000..7aa4955e
@@ -488,10 +488,10 @@ index 00000000..7aa4955e
 +    }
 +}
 diff --git a/docs/api.md b/docs/api.md
-index 247ee0f1..facfe999 100644
+index aba934c9..a342e4ec 100644
 --- a/docs/api.md
 +++ b/docs/api.md
-@@ -1754,6 +1754,39 @@ What each setting reads over HTTP, measured: [measurements.md › Subtitle offse
+@@ -1938,6 +1938,39 @@ What each setting reads over HTTP, measured: [measurements.md › Subtitle offse
  - `observeChanges(_:)` calls its handler on an arbitrary thread, and not again once the `Observation` is released.
  - Bitmap cues are never restyled.
  
@@ -532,14 +532,14 @@ index 247ee0f1..facfe999 100644
  
  An independent second track, for bilingual viewing or language learning.
 diff --git a/docs/source-map.md b/docs/source-map.md
-index 27018d25..d8ba1e2c 100644
+index 268dcc73..e4bcb931 100644
 --- a/docs/source-map.md
 +++ b/docs/source-map.md
-@@ -13,6 +13,7 @@ Which file owns what, folder by folder. Paths are relative to `Sources/AetherEng
+@@ -14,6 +14,7 @@ Which file owns what, folder by folder. Paths are relative to `Sources/AetherEng
  | `AetherEngine+Loading.swift` | Per-backend loaders (remote HLS, native, software, audio, audio-native) and reload. |
  | `AetherEngine+OptionalComponents.swift` | `AetherEngine.OptionalComponent`: which trait-gated components (TrueHD object audio, DTS:X object audio, dual-layer DV, DV still reshaping, DV FEL curves) this build carries. |
  | `AetherEngine+Subtitles.swift` | Embedded and external subtitle pipeline (#88, #112). See note. |
 +| `Subtitles/SubtitleTimestampSample.swift` | Numeric subtitle-start history, connected read coverage, history-first sampling and the public `embeddedSubtitleTimestamps()` query. |
- | `AetherEngine+ClosedCaptions.swift` | In-band CEA-608 closed captions and A53/SEI extraction: `ClosedCaptionTap` (read-only producer observer) plus cue mirroring (#77, #131). |
+ | `AetherEngine+ClosedCaptions.swift` | In-band CEA-608 and CEA-708 closed captions and A53/SEI extraction: `ClosedCaptionTap` (read-only producer observer, one timeline per caption track, the 708-to-608 fallback) plus cue mirroring (#77, #131). |
  | `AetherEngine+Live.swift` | Live window publishing, edge snap, resume clamp, scrub thumbnails. |
  | `AetherEngine+Diagnostics.swift` | Memory probe and live-telemetry bridge. |

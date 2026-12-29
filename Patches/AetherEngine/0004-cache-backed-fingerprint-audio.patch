@@ -370,10 +370,10 @@ index 00000000..00f46aa8
 +    }
 +}
 diff --git a/Sources/AetherEngine/Video/HLSSegmentProducer.swift b/Sources/AetherEngine/Video/HLSSegmentProducer.swift
-index f43828f5..9efda531 100644
+index 33156a17..b46bd6b9 100644
 --- a/Sources/AetherEngine/Video/HLSSegmentProducer.swift
 +++ b/Sources/AetherEngine/Video/HLSSegmentProducer.swift
-@@ -968,6 +968,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
+@@ -1015,6 +1015,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
      /// AE#1109: set once this producer adopted a segment; the first one opened its epoch.
      private var adoptedFirstSegment = false
  
@@ -390,28 +390,28 @@ index f43828f5..9efda531 100644
      /// Max segments ahead of AVPlayer's highest fetched segment. Historically a constant (cut from 20 to
      /// 10; 4K HEVC ~10 MB/seg = 200 MB old buffer); now per session from `LoadOptions.forwardBufferSegments`
      /// via `HLSVideoEngine.forwardWindowSegments`. MUST equal the SegmentCache's forwardWindow so the muxer
-@@ -2769,7 +2779,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
+@@ -2832,7 +2842,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
                          stagingPath: path,
                          byteCount: bytesWritten,
                          videoReach: takeVideoReach(forSegmentIndex: currentMuxerSegmentIndex),
--                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds))
-+                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds),
+-                        lineage: takeLineage(from: muxer))
++                        lineage: takeLineage(from: muxer),
 +                        audioSourceShiftSeconds: audioSourceShiftSeconds)
              // AE#286: per-epoch head. cache.highestStoredIndex is monotonic across restarts and would
              // credit this pump with the previous epoch's production.
              pumpEpochHighestStored = max(pumpEpochHighestStored, currentMuxerSegmentIndex)
-@@ -3127,7 +3138,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
+@@ -3194,7 +3205,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
              cache.adopt(index: idx, stagingPath: result.path,
                          byteCount: result.bytesWritten,
                          videoReach: takeVideoReach(forSegmentIndex: idx),
--                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds))
-+                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds),
+-                        lineage: takeLineage(from: muxer))
++                        lineage: takeLineage(from: muxer),
 +                        audioSourceShiftSeconds: audioSourceShiftSeconds)
              if isLive {
                  reportLiveSegmentFinalized(index: idx, nextIndex: nil)
              } else if onSequentialSegmentFinalized != nil {
 diff --git a/Sources/AetherEngine/Video/SegmentCache.swift b/Sources/AetherEngine/Video/SegmentCache.swift
-index 42b7dc21..8ddf2c1d 100644
+index a7c3bccc..c513dcb7 100644
 --- a/Sources/AetherEngine/Video/SegmentCache.swift
 +++ b/Sources/AetherEngine/Video/SegmentCache.swift
 @@ -76,6 +76,10 @@ final class SegmentCache: @unchecked Sendable {
@@ -503,7 +503,7 @@ index 42b7dc21..8ddf2c1d 100644
              _totalBytes += entry.bytes
              adoptedBytes += entry.bytes
              if entry.index > _highestStoredIndex { _highestStoredIndex = entry.index }
-@@ -689,6 +707,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -697,6 +715,7 @@ final class SegmentCache: @unchecked Sendable {
          entryBytes.removeAll(keepingCapacity: false)
          videoReaches.removeAll(keepingCapacity: false)
          lineages.removeAll(keepingCapacity: false)
@@ -511,7 +511,7 @@ index 42b7dc21..8ddf2c1d 100644
          initSegment = nil
          initVersions.removeAll(keepingCapacity: false)
          inProgress.removeAll(keepingCapacity: false)
-@@ -697,6 +716,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -705,6 +724,7 @@ final class SegmentCache: @unchecked Sendable {
          sealedStagingOrder.removeAll(keepingCapacity: false)
          _totalBytes = 0
          _highestStoredIndex = -1
@@ -519,7 +519,7 @@ index 42b7dc21..8ddf2c1d 100644
          _producerParked = false
          _parkedSinceStore = false
          condition.broadcast()
-@@ -945,6 +965,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -953,6 +973,7 @@ final class SegmentCache: @unchecked Sendable {
                  _totalBytes -= bytes
                  videoReaches.removeValue(forKey: index)
                  lineages.removeValue(forKey: index)
@@ -527,7 +527,7 @@ index 42b7dc21..8ddf2c1d 100644
                  doomed.append(url)
              }
          }
-@@ -983,6 +1004,24 @@ final class SegmentCache: @unchecked Sendable {
+@@ -991,6 +1012,24 @@ final class SegmentCache: @unchecked Sendable {
          if !doomed.isEmpty { onResidentSetChanged?() }
      }
  
@@ -552,7 +552,7 @@ index 42b7dc21..8ddf2c1d 100644
      /// Must be called with condition held.
      private func clearDiskAdmissionMissIfReachedLocked(_ index: Int) {
          if let missTarget = diskAdmissionMissTarget, index >= missTarget {
-@@ -1043,6 +1082,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1051,6 +1090,7 @@ final class SegmentCache: @unchecked Sendable {
          _totalBytes -= entryBytes.removeValue(forKey: index) ?? 0
          videoReaches.removeValue(forKey: index)
          lineages.removeValue(forKey: index)
@@ -560,7 +560,7 @@ index 42b7dc21..8ddf2c1d 100644
          condition.broadcast()
          condition.unlock()
          EngineLog.emit("[SegmentCache] seg-\(index) vanished from disk; entry dropped (AE#451)",
-@@ -1075,6 +1115,26 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1083,6 +1123,26 @@ final class SegmentCache: @unchecked Sendable {
          return readOrDrop(index: index, url: url)
      }
  
@@ -587,7 +587,7 @@ index 42b7dc21..8ddf2c1d 100644
      // MARK: - Progressive delivery
  
      /// How many adoptions `sealedFromStaging` remembers: enough for every reader still draining.
-@@ -1220,12 +1280,21 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1228,12 +1288,21 @@ final class SegmentCache: @unchecked Sendable {
      func awaitFetchHighWater(reaching target: Int, timeout: TimeInterval = 1.0) -> Bool {
          condition.lock()
          defer { condition.unlock() }
@@ -611,7 +611,7 @@ index 42b7dc21..8ddf2c1d 100644
      }
  
      /// Evict segments strictly below cutoff, which the live caller bounds at the consumer's own fetch
-@@ -1240,6 +1309,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1248,6 +1317,7 @@ final class SegmentCache: @unchecked Sendable {
              entries.removeValue(forKey: k)
              videoReaches.removeValue(forKey: k)
              lineages.removeValue(forKey: k)
@@ -619,7 +619,7 @@ index 42b7dc21..8ddf2c1d 100644
              doomed.append(url)
          }
          _evictionCount += doomed.count
-@@ -1569,6 +1639,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1584,6 +1654,7 @@ final class SegmentCache: @unchecked Sendable {
          _totalBytes -= entryBytes.removeValue(forKey: index) ?? 0
          videoReaches.removeValue(forKey: index)
          lineages.removeValue(forKey: index)
@@ -627,7 +627,7 @@ index 42b7dc21..8ddf2c1d 100644
          _evictionCount += 1
          condition.broadcast()
          condition.unlock()
-@@ -1744,6 +1815,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1759,6 +1830,7 @@ final class SegmentCache: @unchecked Sendable {
                      entryBytes.removeValue(forKey: index)
                      videoReaches.removeValue(forKey: index)
                      lineages.removeValue(forKey: index)
@@ -635,7 +635,7 @@ index 42b7dc21..8ddf2c1d 100644
                      doomed.append(url)
                  }
              }
-@@ -1774,6 +1846,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1789,6 +1861,7 @@ final class SegmentCache: @unchecked Sendable {
                      entries.removeValue(forKey: k)
                      videoReaches.removeValue(forKey: k)
                      lineages.removeValue(forKey: k)
@@ -643,7 +643,7 @@ index 42b7dc21..8ddf2c1d 100644
                      doomed.append(url)
                  }
              }
-@@ -1787,6 +1860,7 @@ final class SegmentCache: @unchecked Sendable {
+@@ -1802,6 +1875,7 @@ final class SegmentCache: @unchecked Sendable {
                  entries.removeValue(forKey: k)
                  videoReaches.removeValue(forKey: k)
                  lineages.removeValue(forKey: k)
@@ -859,3 +859,29 @@ index 634a5aa5..b1f993d8 100644
      @Test("Backward refetch does not evict already-produced forward segments")
      func backwardRefetchKeepsForward() {
          // forwardWindow small, backwardWindow wide so production never prunes the trailing end.
+diff --git a/docs/api.md b/docs/api.md
+index aba934c9..0c2bb1d1 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1789,6 +1789,21 @@ A settings screen reads `AetherEngine.displayCapabilities` instead of guessing f
+ 
+ The ids are synthetic (from 400000 up), because there is no stream index on that route. Compare them only with `activeAudioTrackIndex`.
+ 
++### Fingerprint audio from the VOD cache
++
++Call `fingerprintAudio(in:timeoutSeconds:onSegment:)` with a range in source
++seconds, up to 300 seconds long. It reads the active loopback VOD session's
++cached segments without opening a second source. The optional `onSegment`
++callback runs serially on the reader worker. Treat its PCM as provisional
++until the call returns and confirms coverage and session identity.
++
++The returned `AetherFingerprintAudioBatch` contains the requested `sourceRange`
++and the timestamped `buffers` that overlap it. `segmentCount` counts decoded
++segments. `cacheWaitSeconds` and `decodeSeconds` measure time waiting for
++segments and decoding them, respectively. Handle `AetherFingerprintAudioError`
++for an unsupported source, unavailable audio, incomplete coverage or a
++changed session. Cancelling the task stops the reader.
++
+ ### Switching audio tracks
+ 
+ `selectAudioTrack(index:)` is a session-preserving reload. The one exception is the software live route, which switches in place (next paragraph).

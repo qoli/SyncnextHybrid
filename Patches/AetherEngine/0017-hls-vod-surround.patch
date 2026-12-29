@@ -309,3 +309,22 @@ index e9254d00..165200e6 100644
              XCTAssertFalse(acceptance.accepts(.otherCarriage))
              XCTAssertFalse(acceptance.accepts(.inconclusive), "an absence of evidence never reroutes")
          }
+diff --git a/docs/api.md b/docs/api.md
+index c550b77a..4cdc6b2e 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -840,6 +840,14 @@ try await player.load(url: mpd, options: options)
+ 
+ To change options at the same time, use [`reloadAtCurrentPosition(applying:)`](#correcting-a-loadoption-without-restarting-the-item).
+ 
++### Surround sound on HLS video on demand
++
++Call `switchHLSVODSurround(true)` to move an eligible finite MPEG-TS playlist
++from native HLS to the engine's reader for stereo upmixing. Pass `false` to
++return to the playlist URL. A successful switch reloads at the current
++position and returns `true`. A return value of `false` leaves the route
++unchanged. Handle errors from qualification or reload separately.
++
+ ### Cancelling a load
+ 
+ Cancelling the Task that awaits `load()` ends the load at once: it throws `CancellationError` instead of running its connect, open, retry and probe budgets to the end.

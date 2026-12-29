@@ -1,6 +1,6 @@
 # SyncnextHybrid 維護 SOP
 
-更新日期：2026-12-26
+更新日期：2026-12-29
 狀態：Active  
 Owner：SyncnextHybrid
 
@@ -149,22 +149,9 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
       不符合條件的清單維持原生播放，接管後重建失敗則明確報錯。
     - 升級需重驗啟播、暫停與續播位置、選軌、字幕保留、關閉及取消。
       上游能在不強制影片軟解下接管有限 TS 音訊並原位切換時退役。
-13. `0018-profile7-base-pictures.patch`
-    - 2026-12-18 依開發者要求修復 [#1310](https://github.com/superuser404notfound/AetherEngine/issues/1310)。
-      僅檢查 URL 點播的 Matroska HEVC Profile 7、相容 ID 6、PQ、BT.2020。
-      沿用現有 Demuxer 的 64 包預讀上限，從隨機存取畫面開始檢查 8 個視訊包。
-      在完整視窗內只看到基礎層畫面、沒有 RPU 和增強層時，使用引擎內建
-      `baseLayerOnly`，保留原生播放。重建沿用判定，換片及停播清除。
-    - 資料不足、預讀失敗、封包異常或含 Dolby Vision 資料時維持原有路由。
-      開頭 8 幀之後才出現 RPU 的混合片可能以 HDR10 基礎層播放。
-      不依賴片名、來源、網盤或播放失敗重試。上游提供同等判定後退役。
-    - 升級時以 `Profile7PictureAuditTests`、`DoviRpuGapFillerTests` 與書房電視的
-      `RenrenMovie` 驗收。設定 `AE_BASE_PICTURE_MKV` 可加入本機片段的預讀驗證。
-      確認原生播放器在 14–20 秒可見片頭字幕，並對照首幀狀態與時間軸。
-
-14. `0019-headphone-surround.patch`
-    - 依本次指定的耳機空間音訊第一、二階段，串接 `0016` 的立體聲升混與既有
-      `BinauralRenderer`，讓 `0017` 切換有限 TS 時同步傳遞雙耳模式。未更換 pins。
+13. `0019-headphone-surround.patch`
+    - 依 2026-12-26 的耳機空間音訊需求，串接 `0016` 的立體聲升混與既有
+      `BinauralRenderer`，讓 `0017` 切換有限 TS 時同步傳遞雙耳模式。
     - 原來的 `AudioShaping.clamped` 會排除這個組合，公開 audio tap 只能讀取，
       無法回寫播放中的 PCM。只開 binaural 會略過普通立體聲。另開播放器或獨立
       解碼時鐘會失去同一條限幅、換軌與跳轉管線，因此沿用原本的解碼及音訊橋接。
@@ -174,6 +161,11 @@ Syncnext-specific admission、AVKit presentation 或產品 recovery 下沉至上
     - 升級時重驗雙耳混音器可用性、布局切換、限幅與 PTS、seek 重設、物件音訊、
       TS 重建及軟解和橋接的處理狀態。未經渲染不得標成雙耳。上游支援立體聲
       升混後的雙耳輸出、有效狀態與同一 TS 切換時移除此 Patch。
+
+`0018-profile7-base-pictures.patch` 自 7.87.0 起退役。無 RPU 來源的判定與
+`baseLayerOnly` 選擇由上游 `DolbyVisionRecordAudit` 負責。升級時重驗
+`DolbyVisionRecordWithoutRPUTests`、`DoviRpuGapFillerTests` 和書房電視
+`RenrenMovie` 的首幀與時間軸，詳見第 8 節。
 
 `0010-subtitle-bitmap-storage.patch` 自 7.62.1 起退役。Hybrid 使用上游 RGBA 儲存，
 並在載入前設定 0 秒字幕偏移。見第 8 節及 [#929 真機驗證](https://github.com/superuser404notfound/AetherEngine/issues/929)。
@@ -361,6 +353,74 @@ root commit 只允許包含：
 任何問題沒有證據即不得更新 pin。
 
 ## 8. 決策摘要
+
+### 套用 AetherEngine 7.87.0（2026-12-29）
+
+| 依賴 | 升級前 | 升級後 |
+| --- | --- | --- |
+| AetherEngine | 7.84.0 `da31ca6ab0286ae2363c6a53b728f7379e81bd76` | [7.87.0](https://github.com/superuser404notfound/AetherEngine/releases/tag/7.87.0) `5e6a6ca964baa62ad8131952d6800f842d9d5b8d` |
+| FFmpegBuild | 4.2.0 `1640e724dd7502ce0daf02fb57d1bf630a2f8055` | [4.4.0](https://github.com/superuser404notfound/FFmpegBuild/tree/4.4.0) `a3f67010553d887dbd92d27f928d03007f941391` |
+
+本輪以官方 Latest 正式版 7.87.0 為準，其原始 `Package.swift` 要求 FFmpegBuild 4.4.x。
+兩個 tag 均向官方 remote 核對完整 commit。保留 `0001` 後，依賴圖只含一份
+本機 FFmpegBuild。Hybrid 與 SyncNext 的 SwiftPM 解析結果均為 LibDovi 2.3.0、
+LibTrueHD 3.3.0、SMBClient 0.3.1。
+
+**開發者決定**  `Approved minimal Patch`。舊 `0001` 仍匹配 4.2.0，
+首輪回報 `error: patch failed: Package.swift:68`、`error: Package.swift: patch does not apply`。
+開發者批准重整下列六項，驗證上游修復後退役 `0018`，並在調查文件測試後決定
+先完成升級。保留既有播放行為，Seek 對齊另案研究。
+
+- `0001` 只將相依改成本機路徑。`0002` 保留獨立讀取器介面，沿用新版 Demuxer 鎖定流程。
+- `0004` 沿用上游 `takeLineage(from: muxer)`，保留指紋 PCM 所需的來源位移。
+  `0007` 在關閉串流時保留診斷及上游共用資料的釋放流程。
+- `0013` 保留軟解原始畫格、來源 PTS 與 flush generation。上游 video tap
+  最寬 512 像素且只保留最新畫面，無法替代此介面。`0015` 更新字幕文件與測試上下文。
+- `0009`、`0011`、`0012`、`0014`、`0016` 原樣重播。
+  `0017`、`0019` 只增補文件，升混與耳機渲染程式碼不變。
+
+**公開 API 文件**  官方 7.84.0 和 7.87.0 均通過公開成員檢查，兩版套用本機
+功能後均缺相同的 10 個名稱。該檢查只在引擎 README 與 docs 搜尋名稱。
+分別於 `0004`、`0013`、`0017`、`0019` 補上快取音訊、畫格觀測、
+有限 HLS 升混和雙耳處理的用法、限制與回傳語意。四項文件測試通過，未放寬斷言。
+
+**重播及測試**
+
+- 升級前獨立重播 14 項與原本的子模組檔案樹相同。升級後執行兩次
+  `Scripts/apply-patches.sh`，兩次均通過 manifest、13 項嚴格套用、SwiftPM
+  解析、Hybrid 建置及測試、generic tvOS 建置。兩個子模組均保持 detached HEAD。
+  兩次完整 tree 相同，AetherEngine 為 `c31b70aa1d6d4b29d8bb152df7e246695bbae739`，
+  FFmpegBuild 為 `44597e2efd346cc0f799332b9b0c654e413de914`，後者無 Patch。
+- Hybrid 兩次均執行 208 項，4 項外部素材測試跳過，零失敗。從 Explorer
+  第 7、8 集本機素材各解出前 600 秒 WAV 後重跑全套，205 項通過，零失敗。
+  尚缺第 20、21 集指紋封包與 MDD 片頭、片尾素材，三項跳過。載入失敗、
+  取消與顯示條件釋放另由 `Scripts/test-playback-load-failure.sh` 通過。
+- 由正式 tree 匯出引擎，啟用 Hybrid 相同的四個 traits，焦點 XCTest 53 項及
+  Swift Testing 153 項通過。涵蓋快取、音訊 tap、分片、診斷、視訊觀測、
+  字幕、升混、耳機雙耳渲染與 Dolby Vision 判定。
+- SyncNext 正式目錄已驗證 OpenList。首次建置時 Xcode 未解析到 LibTrueHD 3.3.0。
+  同步 App 的 `Package.resolved` 並依鎖定版本解析後，SyncNext 與內嵌 TopShelf
+  均通過 generic tvOS 和 generic tvOS Simulator 建置。Simulator 僅驗證編譯。
+  專案直接連結 SyncnextHybrid，App 原有直接匯入 AetherEngine 的程式碼仍在。
+
+**書房電視**  tvOS 26.6.1、SyncNext 1.234 (628) 簽章 Debug。實機使用的
+AetherEngine 候選 tree `2b7af1ce08e7e3322aafb50c36aa77b4ce1ef856`
+與正式 tree 僅差 `docs/api.md`。驗收副本的 `RenrenMovie` 從裝置資料庫
+取得唯一同名訂閱並按頁查找，未修改正式 App 的驗收程式。
+
+- 上游 [#1310 修復](https://github.com/superuser404notfound/AetherEngine/commit/5bb130b5)
+  涵蓋 Profile 7 與 8.1。無 RPU、保留 RPU、資料不足、TrueHD 交錯及排除
+  雙層組裝的測試通過。未套 `0018` 時，老电影第 8 頁的《化石的荒野》(1982)
+  在百度和夸克線路均以原生 AVPlayer 播放。兩線各六次取樣均為 3840×2160、
+  ready、零掉幀，末次分別至 27.17 秒與 26.20 秒。截圖可見片頭。
+  只驗證啟播及片頭，未驗證 HDR 輸出或整片。
+- `Aether770Integration` 核對引擎版本為 7.87.0，原生 HLS 播放通過。
+  AV1 代理播放通過 AVKit 導航與獨立音訊讀取，在 `2..<5` 秒取得 143999 幀，
+  所選音軌不變。
+- 另一次 AV1 程式式 `.position` 指向 7 秒，落點為引擎 6 秒、Proxy 7 秒，
+  未通過小於 1 秒的斷言。AVKit 導航則兩者均為 7 秒。兩版的關鍵幀選擇
+  演算法相同，未確認差距持續多久。保留原測試與
+  [既有定位契約](AVKIT_UI_PROXY_TIMELINE_MODEL.md)，不把此項記為通過。
 
 ### #1310 原生播放首幀驗收（2026-12-18）
 

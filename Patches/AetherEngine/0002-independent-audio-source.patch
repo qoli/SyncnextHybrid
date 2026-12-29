@@ -1,8 +1,8 @@
 diff --git a/Sources/AetherEngine/Demuxer/Demuxer.swift b/Sources/AetherEngine/Demuxer/Demuxer.swift
-index 9747d540..92676707 100644
+index 9128321c..3b536ad3 100644
 --- a/Sources/AetherEngine/Demuxer/Demuxer.swift
 +++ b/Sources/AetherEngine/Demuxer/Demuxer.swift
-@@ -592,7 +592,9 @@ public final class Demuxer: @unchecked Sendable {
+@@ -657,7 +657,9 @@ public final class Demuxer: @unchecked Sendable {
      var residentBytesAhead: Int64 { avioProvider?.residentBytesAhead ?? 0 }
  
      // Forward-only custom sources report false.
@@ -13,7 +13,7 @@ index 9747d540..92676707 100644
  
      /// True when the source carries its Dolby Vision enhancement layer as a stream of its own, a UHD Blu-ray clip's
      /// second PID (`BluRayDolbyVisionLayers`) or a second video track (`SeparateDolbyVisionLayers`): the video packets
-@@ -949,6 +951,11 @@ public final class Demuxer: @unchecked Sendable {
+@@ -1035,6 +1037,11 @@ public final class Demuxer: @unchecked Sendable {
          }
      }
  
@@ -25,7 +25,7 @@ index 9747d540..92676707 100644
      // MARK: - Open Strategies
  
      private func openLocal(url: URL) throws {
-@@ -1059,6 +1066,11 @@ public final class Demuxer: @unchecked Sendable {
+@@ -1150,6 +1157,11 @@ public final class Demuxer: @unchecked Sendable {
          }
      }
  
@@ -37,7 +37,7 @@ index 9747d540..92676707 100644
      /// A remote disc image (ISO 9660 / UDF / BDMV) by URL extension, or an extensionless URL this
      /// process already recognized as one from its `Content-Type` or volume signature (AE#860). Gates the HTTP disc-adapter
      /// path so a normal media URL keeps the optimized streaming AVIOReader open with no probe cost.
-@@ -2963,6 +2975,13 @@ public final class Demuxer: @unchecked Sendable {
+@@ -3061,6 +3073,13 @@ public final class Demuxer: @unchecked Sendable {
          return ctx.pointee.start_time
      }
  
@@ -51,7 +51,7 @@ index 9747d540..92676707 100644
      /// Index of the best video stream, or -1.
      /// Clamped: av_find_best_stream returns AVERROR_STREAM_NOT_FOUND (-1381258232)
      /// on failure, not -1; normalize to -1 to avoid garbage in logs.
-@@ -3001,7 +3020,7 @@ public final class Demuxer: @unchecked Sendable {
+@@ -3109,7 +3128,7 @@ public final class Demuxer: @unchecked Sendable {
          answeredFromStreams(\.firstAudioStreamIndexByType) { Self.firstAudioStreamIndexByType($0) }
      }
  
@@ -60,7 +60,7 @@ index 9747d540..92676707 100644
          answeredFromStreams(\.audioTracks) { trackInfos(in: $0, ofType: AVMEDIA_TYPE_AUDIO) }
      }
  
-@@ -3569,7 +3588,7 @@ public final class Demuxer: @unchecked Sendable {
+@@ -3731,7 +3750,7 @@ public final class Demuxer: @unchecked Sendable {
      /// here is counted, `close()` waits for the count to drain before it frees anything, and once
      /// `close()` has started no new caller gets a stream. Never waits on `accessLock`, so it cannot
      /// wait out a network read either. `body` must be short and must not call back into the demuxer.
@@ -69,7 +69,7 @@ index 9747d540..92676707 100644
          guard index >= 0 else { return nil }
          streamTableLock.lock()
          guard Int(index) < streamTable.count else {
-@@ -3595,7 +3614,7 @@ public final class Demuxer: @unchecked Sendable {
+@@ -3757,7 +3776,7 @@ public final class Demuxer: @unchecked Sendable {
      /// `pacing`, when >= 0 and not already in `keep`, is delivered at `AVDISCARD_NONKEY` instead of
      /// being dropped: keyframes only, enough to give a side reader a read-position control point
      /// between sparse target packets (#230). -1 keeps the original all-or-nothing behavior.
@@ -78,16 +78,16 @@ index 9747d540..92676707 100644
          accessLock.lock()
          defer { accessLock.unlock() }
          guard let ctx = formatContext else { return }
-@@ -3705,7 +3724,7 @@ public final class Demuxer: @unchecked Sendable {
-         return compositionRepair?.keyframeAdvanceTicks ?? 0
+@@ -3894,7 +3913,7 @@ public final class Demuxer: @unchecked Sendable {
+         packingSample = (index, receive)
      }
  
 -    func readPacket(isCurrent: @Sendable () -> Bool = { true }) throws -> UnsafeMutablePointer<AVPacket>? {
 +    public func readPacket(isCurrent: @Sendable () -> Bool = { true }) throws -> UnsafeMutablePointer<AVPacket>? {
-         accessLock.lock()
-         defer { accessLock.unlock() }
-         if !peekedPackets.isEmpty {
-@@ -4080,7 +4099,7 @@ public final class Demuxer: @unchecked Sendable {
+         var receive: (@Sendable ([UInt8]) -> Void)?
+         let packet = try accessLock.withLock {
+             let packet: UnsafeMutablePointer<AVPacket>?
+@@ -4329,7 +4348,7 @@ public final class Demuxer: @unchecked Sendable {
      /// from regardless, so the result is discardable; a caller that would otherwise read the wrong
      /// region on a forward-only source (AE#366's prime hunt) has to be able to ask.
      @discardableResult
@@ -96,7 +96,7 @@ index 9747d540..92676707 100644
          accessLock.lock()
          defer { accessLock.unlock() }
          guard let ctx = formatContext,
-@@ -4997,7 +5016,7 @@ public final class Demuxer: @unchecked Sendable {
+@@ -5268,7 +5287,7 @@ public final class Demuxer: @unchecked Sendable {
          return (avioProvider?.readByteBudgetExhausted ?? false) || interrupt.inputCeilingHit
      }
  

@@ -491,3 +491,24 @@ index 1e71d3e9..5653b202 100644
              let decoder = AudioDecoder()
              decoder.shaping = shaping
              try decoder.open(stream: stream)
+diff --git a/docs/api.md b/docs/api.md
+index 4cdc6b2e..5b61bfd9 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1868,6 +1868,16 @@ Values are clamped, and read back clamped. The default shapes nothing and leaves
+ 
+ See [Audio shaping](formats.md#audio-shaping) for what each setting does to the signal.
+ 
++### Checking headphone output
++
++Read `binauralAudioActive` to check whether the current native or software
++video session is rendering binaural audio. It stays false on other paths.
++A requested setting alone cannot tell you whether a pending reload has
++activated the renderer. With `stereoSurround` and `binaural` enabled together,
++stereo is upmixed before binaural rendering and the output has two channels.
++For eligible HLS VOD, use `switchHLSVODSurround(true, binaural: true)` to
++select both in the same reload.
++
+ ### Track loudness on audio-only sessions
+ 
+ `LoadOptions.normalizationGainDB` applies a fixed gain in dB to an `audioOnly` session: the track's ReplayGain, or a server's measured normalization gain (Jellyfin's `NormalizationGain`). nil (the default) applies none. Video sessions ignore it.

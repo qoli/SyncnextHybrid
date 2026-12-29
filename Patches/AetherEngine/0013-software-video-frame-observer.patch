@@ -1,8 +1,8 @@
 diff --git a/Sources/AetherEngine/AetherEngine+FrameTimes.swift b/Sources/AetherEngine/AetherEngine+FrameTimes.swift
-index d5bf23dd..4ce81f6d 100644
+index e2a7158d..f4c43bb5 100644
 --- a/Sources/AetherEngine/AetherEngine+FrameTimes.swift
 +++ b/Sources/AetherEngine/AetherEngine+FrameTimes.swift
-@@ -38,6 +38,15 @@ extension AetherEngine {
+@@ -53,6 +53,15 @@ extension AetherEngine {
          softwareHost?.setVideoFrameTimeObserver(observer)
      }
  
@@ -19,22 +19,22 @@ index d5bf23dd..4ce81f6d 100644
      /// session exists (#311).
      ///
 diff --git a/Sources/AetherEngine/AetherEngine+Loading.swift b/Sources/AetherEngine/AetherEngine+Loading.swift
-index eea8da03..58ddfaab 100644
+index 829b628d..9b69acc6 100644
 --- a/Sources/AetherEngine/AetherEngine+Loading.swift
 +++ b/Sources/AetherEngine/AetherEngine+Loading.swift
-@@ -2167,6 +2167,7 @@ extension AetherEngine {
+@@ -2903,6 +2903,7 @@ extension AetherEngine {
          // #311: a load builds a new host and a new renderer, so an observer installed once by the
          // host app has to be carried across the seam, exactly as the native session does at load.
          host.setVideoFrameTimeObserver(softwareVideoFrameTimeObserver)
 +        host.setVideoFrameObserver(softwareVideoFrameObserver)
+         host.setSubtitleOverlayProvider(subtitleFrameOverlayProvider)
          // #353: the settled picture size, wired next to the frame times because a host laying out an
          // overlay needs the rectangle as well as the clock, and both come off this renderer.
-         mirrorSoftwareDisplaySize(from: host.$videoDisplaySize, storeIn: &softwareCancellables)
 diff --git a/Sources/AetherEngine/AetherEngine.swift b/Sources/AetherEngine/AetherEngine.swift
-index a438d69d..8d639f41 100644
+index 28016290..303199db 100644
 --- a/Sources/AetherEngine/AetherEngine.swift
 +++ b/Sources/AetherEngine/AetherEngine.swift
-@@ -2773,6 +2773,7 @@ public final class AetherEngine: ObservableObject {
+@@ -3375,6 +3375,7 @@ public final class AetherEngine: ObservableObject {
      /// The software path's equivalent (#311), held for the same reason: a `load()` builds a fresh
      /// host, and the observer has to survive it. See `setSoftwareVideoFrameTimeObserver`.
      var softwareVideoFrameTimeObserver: SoftwareVideoFrameTimeObserver?
@@ -42,8 +42,8 @@ index a438d69d..8d639f41 100644
  
      func setPresentationAxis(_ map: PresentationAxisMap) {
          presentationAxis = map
-@@ -9087,6 +9088,7 @@ public final class AetherEngine: ObservableObject {
-             isResettingPictureInPictureForStop = false
+@@ -11591,6 +11592,7 @@ public final class AetherEngine: ObservableObject {
+             pictureInPictureFlagOutlivedSoftwareSession = true
          }
          softwareHost?.setVideoFrameTimeObserver(nil)
 +        softwareHost?.setVideoFrameObserver(nil)
@@ -51,10 +51,10 @@ index a438d69d..8d639f41 100644
          softwarePiPSource = nil
          softwareHost = nil
 diff --git a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
-index 3ba84e87..3fe63edc 100644
+index 65e77a64..8afa7c15 100644
 --- a/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
 +++ b/Sources/AetherEngine/Native/SoftwarePlaybackHost.swift
-@@ -601,6 +601,10 @@ final class SoftwarePlaybackHost {
+@@ -988,6 +988,10 @@ final class SoftwarePlaybackHost {
          renderer.setFrameEnqueuedObserver(observer)
      }
  
@@ -62,11 +62,11 @@ index 3ba84e87..3fe63edc 100644
 +        renderer.setVideoFrameObserver(observer)
 +    }
 +
-     /// #303: the renderer's own view of what reached the display. Async because the AVFoundation
-     /// accessor is; the memprobe already runs in an async context, so it is read there rather than
-     /// cached, and the line never carries a stale snapshot.
+     /// AE#1383: frames for the video tap, taken where they are handed to the display queue.
+     func setVideoFrameTap(_ tap: VideoFrameTapWorker?) {
+         renderer.setVideoFrameTap(tap)
 diff --git a/Sources/AetherEngine/Renderer/SampleBufferRenderer.swift b/Sources/AetherEngine/Renderer/SampleBufferRenderer.swift
-index aa7cf789..883c44aa 100644
+index 0b276331..f85dadeb 100644
 --- a/Sources/AetherEngine/Renderer/SampleBufferRenderer.swift
 +++ b/Sources/AetherEngine/Renderer/SampleBufferRenderer.swift
 @@ -274,6 +274,13 @@ final class SampleBufferRenderer: @unchecked Sendable {
@@ -83,19 +83,20 @@ index aa7cf789..883c44aa 100644
      /// The host's own hook on the same moment, kept apart from the public #311 observer: the source
      /// timestamp of every frame the queue target accepted, whether it left the reorder buffer on its own
      /// or in a drain. Same locking as the observer.
-@@ -1072,10 +1079,12 @@ final class SampleBufferRenderer: @unchecked Sendable {
+@@ -1357,11 +1364,13 @@ final class SampleBufferRenderer: @unchecked Sendable {
          // to a failed sample-buffer creation never reaches this line and is never reported.
          reorderLock.lock()
          let observer = _frameEnqueuedObserver
 +        let videoObserver = accepted ? _videoFrameObserver : nil
          let generation = _flushGeneration
          let handoverHook = accepted ? _handoverHook : nil
+         let videoFrameTap = accepted ? _videoFrameTap : nil
          reorderLock.unlock()
          observer?(SoftwareVideoFrameTime(presentation: pts, generation: generation))
 +        videoObserver?(SoftwareVideoFrame(pixelBuffer: pixelBuffer, presentation: pts, generation: generation))
          if let handoverHook, pts.isNumeric { handoverHook(CMTimeGetSeconds(pts)) }
+         videoFrameTap?.offer(pixelBuffer, sourceSeconds: CMTimeGetSeconds(pts), generation: generation)
  
-         reorderLock.lock()
 diff --git a/Sources/AetherEngine/SoftwareVideoFrame.swift b/Sources/AetherEngine/SoftwareVideoFrame.swift
 new file mode 100644
 index 00000000..b1264045
@@ -225,3 +226,24 @@ index 00000000..0e8b7ac1
 +        engine.setSoftwareVideoFrameTimeObserver(nil)
 +    }
 +}
+diff --git a/docs/api.md b/docs/api.md
+index 0c2bb1d1..4f8af42a 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -2895,6 +2895,16 @@ A decode route gives up after 10 s. A 4K Dolby Vision Profile 5 frame is reshape
+ - A native Dolby Vision title in its first second, before its first segment is written whole. Ask again.
+ - The decode ran past its 10 s budget.
+ 
++### Observing software video frames
++
++`setSoftwareVideoFrameObserver(_:)` delivers a `SoftwareVideoFrame` when the
++software renderer accepts a picture after reordering and seek filtering.
++Use `presentation` for its source timestamp and `generation` to discard stale
++pictures after a flush or a new load. The callback runs on the decode thread.
++Return promptly, leave the pixel buffer and its attachments untouched, and
++release retained frames when they expire. The observer survives a load.
++Pass `nil` to remove it.
++
+ ### The video frame tap
+ 
+ `installVideoFrameTap(maxFPS:maxWidth:)` delivers small sRGB pictures of what is on screen while it plays (AE#1383). It is made for ambient light that follows the picture, such as Philips Hue. For one full-size picture use `captureDisplayedFrame()`.
