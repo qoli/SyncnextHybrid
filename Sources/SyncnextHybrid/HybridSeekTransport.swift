@@ -155,14 +155,13 @@ enum HybridSeekTransport {
             guard isCurrent() else { return nil }
         }
         try Task.checkCancellation()
-        // AVKit has already committed the carrier to this target. Snapping
-        // dav1d to a different keyframe would leave the picture out of sync.
-        let exact = intent == .automaticSkip || proxyOrigin == .avKit
-        // Only a programmatic Proxy position can choose a different client
-        // destination. Capture synchronously, on Aether's main-actor publisher.
-        // A later clock sample could belong to preroll or to another seek.
+        // Only a skip has a hard boundary. AVKit commits its own client seek
+        // while the renderer is free to land on a nearby keyframe.
+        let exact = intent == .automaticSkip
+        // Both Proxy entry points call Aether's public programmatic API.
+        // Capture its ticket even when AVKit owns the original navigation.
         var events = HybridProxySeekEvents(target: target)
-        let observation = proxyOrigin == .programmatic && !exact
+        let observation = proxyOrigin != nil && !exact
             ? engine.seekEvents.sink { events.record($0) } : nil
         defer { observation?.cancel() }
         await engine.seek(to: target, exact: exact)

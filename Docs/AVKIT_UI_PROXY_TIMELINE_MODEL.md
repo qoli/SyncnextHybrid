@@ -112,6 +112,8 @@ AetherEngine 可透過以下訊號影響 HLS Proxy。
 
 - 程式式 `.position` 對應的 `SeekEvent.landed(renderedTime:)` 可以在當代
   acknowledge 時修正一次 playhead。這個時間已扣除來源 PTS 原點。
+- AVKit 的 `.position` 若吸附到其他位置，同代回應只登記落點。兩端復播且
+  時鐘連續前進後，Server 才採用當下的呈現時間，連同供片窗口對齊一次。
 - loading、rebuffering、stalled 及軟解預捲持有時鐘（`isClockHeld`）：暫停
   供片並投影為 `waitingToPlay`；
 - ended：投影為 ended；
@@ -125,18 +127,20 @@ Server 的 rate、playhead 或 seek generation。
 ### 4.1 正式流程
 
 ```text
-使用者在 AVKit UI 選定目標
+使用者暫停、移動 AVKit 滑桿、確認復播（或在播放中按方向鍵跳轉）
   -> timeToSeekAfterUserNavigatedFrom
        -> HLS Proxy 同時接受目標、復播速率與權威 generation，進入 waitingToPlay
        -> 同一個 AVKit callback 直接把 seek 發送給 AetherEngine
   -> AVKit 對 Proxy AVPlayer 執行 client seek
   -> HLS Proxy 暫扣新供應的目標 segment，等待相同 generation 的 Aether 回應
-  -> AetherEngine seek 返回
+  -> AetherEngine 回報實際落點，普通定位允許關鍵幀吸附
   -> HLS Proxy acknowledge generation 並恢復 segment 供應
   -> Server 收齊本代 Aether 回應與落點證據後解除 seek 等待：
        本代 HTTP segment resolved，或已完成 client seek 的實際快取落點
   -> HLS Proxy 依權威 rate 決定 Aether 應恢復 Play 或維持 Pause
   -> AVKit 自動離開 waitingToPlay
+  -> 若落點有變，等同代 client 定位完成，AVPlayer 和呈現時鐘都恢復前進
+       -> 以當下的呈現時間校正 Server 和 HLS 窗口，必要時只校正 AVPlayer 一次
 ```
 
 ### 4.2 為何使用 `timeToSeekAfterUserNavigatedFrom`
@@ -168,7 +172,7 @@ AVKit UI seek 呼叫 `prepareSeek(..., emitsSeekRequest: false)`：
 程式式 `HybridPlaybackSession.seek(to:)` 走 Server 的 `.seekRequested` 路徑。
 兩條入口共用 generation 與 acknowledge 的規則。
 
-#### 程式式定位的實際落點
+#### 同一代的落點與兩種定位時序
 
 普通 `.position` 允許 dav1d 選擇鄰近關鍵幀。Server 先保留請求位置和
 generation。Hybrid 在送出唯一一次 Aether seek 前訂閱 `seekEvents`，
@@ -176,7 +180,11 @@ generation。Hybrid 在送出唯一一次 Aether seek 前訂閱 `seekEvents`，
 `.landed(renderedTime:)`。例如每兩秒一個關鍵幀的測試片，要求 7 秒可能
 落在 6 秒，要求 7.4 秒則可能落在 8 秒。是否吸附及落點由解碼器決定。
 
-收到當代回應時，Server 先更新權威 playhead，再於解除供片等待前同步
+這裡的 `.programmatic` 是 Hybrid 呼叫 Aether 公開 API 時產生的事件來源。
+使用者操作的入口由 `HybridProxyNavigation.origin` 區分。AVKit 與程式式
+定位都要核對落點事件，不能從 AVPlayer 顯示時間推斷解碼器的選擇。
+
+程式式定位收到當代回應時，Server 先更新權威 playhead，再於解除供片等待前同步
 HLS 供應窗口。此時才向 AVPlayer 發送一次零容差 seek，目的地為該落點。
 等待解除仍須本代落點附近的 HTTP segment 或已完成的快取定位證據。
 先前位置的證據失效。新一代、停止或路由切換會使舊回應失效。
@@ -184,8 +192,12 @@ HLS 供應窗口。此時才向 AVPlayer 發送一次零容差 seek，目的地�
 
 拒絕、停滯、缺少確認或落點超出有效範圍時，當代定位明確失敗，解除
 等待中的 HLS 請求並回報錯誤。禁止用意圖位置、一般 `currentTime` 取樣
-或帶原點的 `sourceTime` 補一個成功落點。AVKit 導航由系統提交 client
-位置，`.automaticSkip` 使用已知精確目標。這兩條路徑維持 exact seek。
+或帶原點的 `sourceTime` 補一個成功落點。
+
+AVKit 已接手 client 定位，Server 因而保留使用者所選位置、對應的供片窗口
+和同代快取證據。Aether 回應可以先於或晚於 `willResume`。兩者都不能
+單獨觸發校正。若此時改到另一個關鍵幀，原本的 HTTP 或快取落點可能
+無法再解除等待。
 
 AVKit 導航提交把選定的 `AVPlayer.defaultRate` 與目標寫入同一代 Server seek。
 拖曳前後觀察到的 `AVPlayer.rate` 反映 client 當時的狀態。這次導航的復播意圖由
@@ -214,22 +226,23 @@ Aether 收到的第一個操作是 seek，同代落點被接受後才按當時�
 取代、取消、停止或換路由會結束等待。程式式 client completion 只由
 AVPlayer 的 seek 回呼確認，AVKit 的 `willResume` 只可完成 AVKit 自己的導航。
 
-tvOS 26.6.1 的原生滑桿在暫停且維持焦點時可能保留暫停前的選取位置。
-此時 AVPlayer 的 `currentTime()` 已更新，但直接按播放可能讓 AVKit 送回
-舊選取。例如定位到 36 秒後，系統仍提出從 36 秒跳回 15.180 秒的請求。
-舊選取甚至可能早於暫停指令，不可用固定時間差推斷復播意圖。
+#### 復播後對齊吸附落點
 
-只有掛載中的 Proxy 完成程式式 `.position` 且仍暫停時，Hybrid 才記錄同代
-AVPlayer 落點並觀察播放器收到的輸入。觀察器拒絕辨識所有手勢，按鍵和觸控
-仍由原生控制項處理。若使用者直接按「播放／暫停」，且回呼起點仍等於本代
-落點，delegate 回傳該起點。AVKit 的速率事件恢復播放，不增加 generation。
-方向鍵、滑動、選取等其他輸入會保留 AVKit 原有導航。沒有按鍵證據的回呼
-也依原有導航處理。下一次導航、復播、切換路由或拆除控制器皆清除觀察。
+按鍵、滑桿、焦點和確認復播都交由 AVKit 處理。Hybrid 不攔截或觀察遙控器
+按鍵，不回傳 `oldTime` 來撤銷選點，也不從 `willResume` 強制播放。
 
-此處只保護直接復播。焦點停在滑桿時，方向鍵可能從舊選取起算。在書房電視
-實測，畫面和三個時鐘已到 36 秒，滑桿仍選在 15 秒。直接按左再確認會去
-約 5 秒。先按上移到資訊，再按下回到滑桿，選取會刷新到 36 秒，再按左則
-選到約 26 秒。Hybrid 不會自行移動焦點、重綁播放器或改寫手動選點。
+若吸附改變了落點，等同代 Aether 和 client 定位都結束、Server 及兩端在播放、
+renderer 結束預捲，再於既有的 Server 更新取樣。AVPlayer 須到達選點，
+呈現時鐘須到達實際落點。兩者各自連續向前，才按當下的呈現時間對齊。
+軟解時鐘先扣除來源原點。已播放的時間要保留，不能把播放進度倒回關鍵幀。
+暫停、等待及時鐘停頓會中斷連續取樣。新導航取代舊代，舊回應不能再校正。
+校正不產生新 generation、不重送 Aether seek、不重綁播放器。
+
+Server 的 playhead 與供片窗口一同更新。AVPlayer 相對呈現時間的差距達
+0.25 秒時，向同一載體送一次零容差定位，目標為該筆呈現時間，保留原速率。
+書房電視的 HLS 載體重新定位會消耗約四分之一秒，對較小偏差再次定位
+可能擴大誤差。兩者都在播放後才做這個判定。這個門檻與第 5.2 節的
+等待後落後修復各自獨立。
 
 ### 4.5 片尾 seek、完成與重播
 
@@ -238,10 +251,9 @@ AVPlayer 落點並觀察播放器收到的輸入。觀察器拒絕辨識所有�
 相同的 target 猜測使用者意圖。App 的 fingerprint 自動跳過傳入
 `.automaticSkip`；一般定位與歷史進度保持 `.position`。
 
-`.automaticSkip` 和 Proxy 的 AVKit 使用者導航都以公開 `seek(to:exact: true)`
-保留目標時間。AVKit 的前後跳轉仍為 `.position`，因此在片尾停住，不會觸發自動
-完成。若允許 dav1d 吸附關鍵幀，AVKit 可能停在 34.111 秒而影像從 36 秒開始。
-程式式 `.position` 與 native route 的一般定位維持 `exact: false`。
+只有 `.automaticSkip` 以公開 `seek(to:exact: true)` 保留辨識出的跳段邊界。
+AVKit 前後跳轉、程式式 `.position` 與 native route 的一般定位均使用
+`exact: false`。一般定位在片尾停住，不會觸發自動完成。
 
 AetherEngine #164 將有限 VOD 結尾前 0.5 秒視為片尾，該位置的 `play()`
 會自行 seek 到 0。Hybrid 以相同既有容差集中判定，回歸測試直接比對 pinned
@@ -334,6 +346,9 @@ fixture 略過）、Device／Simulator 建置通過。AirPlay 未驗，不由時
 推定實際可聞輸出。原始失敗、驗收順序修正與本輪 Log／報告留在私人 artifacts。
 
 ### 5.2 連續後退後的 AVPlayer 等待與校正
+
+本節處理已經完成落點對齊後，載體因另一次 HLS 等待而持續落後的情形。
+第 4.4 節的吸附校正仍在等待復播時，不能同時啟動這條路徑。
 
 每次後退 10 秒都會開啟新的 generation。即使雙方落點相同，AVPlayer 也可能
 在等候下一段 HLS 時停住，讓持續播放的畫面超前。驗收需要同時比較 AVPlayer
@@ -457,11 +472,18 @@ navigation-target-received
 seek-prepared
 avkit-seek-projected
 navigation-forwarded-to-aether origin=avKit transport=seek-without-pause
-navigation-seek-dispatched
+navigation-seek-dispatched origin=avKit exact=false
 seek-response acknowledged=true
+renderer-landing-accepted origin=avKit
 navigation-landed intent=position endDisposition=none
 navigation-will-resume
+avkit-resumed-landing
+client-correction-began reason=avkit-landing
+client-correction-completed reason=avkit-landing
 ```
+
+`navigation-will-resume` 可能先於 Aether 回應。若落點與選點不同，兩者及
+實際復播都須早於 `avkit-resumed-landing`。最後兩行只在需要校正載體時出現。
 
 程式式 `.position` 須在同一代看見下列事件。比對 `requested`、`rendered`、
 `server` 和 AVPlayer 完成時的 `proxyTime`，並分開檢查後續實際呈現時鐘。
@@ -513,7 +535,38 @@ Proxy fixture。等 `waiting-for-pause` 後按暫停，等 `waiting-for-navigati
 方向鍵選定位置並按播放。每步核對單一 generation、AVKit 完成定位及兩個播放時鐘
 皆前進。共五步，長距離前後跳轉由遙控器選定。
 
-### 9.1 程式式定位與遙控器復播
+### 9.1 使用遙控器驗證吸附及復播
+
+App 的 Debug case `AVKitSeekLanding` 掛載正式播放器，只觀察控制事件和時鐘。
+使用已查驗關鍵幀從 0 秒起等距排列的測試片。下例適用於 150 秒、每兩秒
+一個關鍵幀的 AV1 片源。
+
+```text
+--syncnext-acceptance-case=AVKitSeekLanding
+--syncnext-acceptance-run-id=<UUID>
+--avkit-landing-url=<URL>
+--avkit-landing-gop=2
+--avkit-landing-steps=2,-1,2,-2,1
+```
+
+1. 在 `waiting_for_pause` 按播放／暫停。兩端都暫停且 generation 未變才進入選點。
+2. 在 `waiting_for_selection` 按方向鍵，正數向右、負數向左，絕對值為次數。
+   再按播放／暫停確認。每步以一次原生導航提交，每按一次方向鍵約移動 10 秒。
+3. 核對同代的選點、實際落點、復播與校正順序。AV1 要有至少一次明顯吸附。
+   等距關鍵幀不適用的精確定位片源用 `--avkit-landing-gop=0`。長片可用
+   `--avkit-landing-steps=93,-65` 核對長距離跳轉。
+4. 另以 `--avkit-landing-steps=6 --avkit-landing-bursts=-4,1` 驗證播放中
+   的連續方向鍵。在 `waiting_for_burst` 直接按鍵，每次輸入各產生一代。
+5. 復播後取樣 8 秒，至少 24 筆穩定樣本且前進至少 7 秒。十次連按後改為
+   30 秒、至少 90 筆並前進至少 29 秒。AVPlayer 和 Server 各自相對呈現
+   時鐘的最大差距均須在 0.3 秒內，播放器、item、delegate、overlay 保持一致。
+
+遙控器控制確認時機。單按方向鍵後要在選點仍顯示時確認，可於復播後再截圖。
+在書房電視 tvOS 26.6.1 上觀察到，停留期間控制列可能收起。其後按播放
+只恢復原位置的速率，沒有 `navigation-target-received`。這種操作沒有
+提交導航，不能計為 seek 通過，也不能由 Proxy 猜測滑桿位置補送 seek。
+
+### 9.2 程式式定位的獨立驗證
 
 App 的 Debug case `ProxySeekLanding` 使用可見時間碼、已查驗關鍵幀位置的片源。
 每一步填入操作、請求秒數、預期落點。以下例子適用於每兩秒一個關鍵幀、
@@ -523,16 +576,15 @@ App 的 Debug case `ProxySeekLanding` 使用可見時間碼、已查驗關鍵幀
 --syncnext-acceptance-case=ProxySeekLanding
 --syncnext-acceptance-run-id=<UUID>
 --proxy-landing-url=<URL>
---proxy-landing-steps=paused:7:6,remotePlay:37:36,paused:7.4:8,playing:37:36,http:7.4:8,skip:7.4:7.4
+--proxy-landing-steps=playing:37:36,http:7.4:8,skip:7.4:7.4
 ```
 
 - `paused` 及 `settledPause` 保持暫停 12 秒供截圖。後者先暫停 4 秒再定位。
   同代呈現時間、Server、AVPlayer 與預期落點的誤差均須小於 0.1 秒。
   截圖另比對畫面時間碼和以整秒顯示的 AVKit 進度，記錄滑桿是否持有焦點。
-- `remotePlay` 等待 `waiting_for_remote_play` 後只按播放，禁止先移動焦點。
-  須從落點復播，且不能新增 generation。另以真正的方向鍵驗證主動導航。
-- `hold` 在確認暫停的三個時鐘後直接進入下一步。以
-  `hold:73:72,remotePlay:23:22` 驗證暫停中兩次定位後從 22 秒復播。
+- `hold` 在確認暫停的三個時鐘後直接進入下一步。`remotePlay` 會先做程式式
+  定位再等待按播放，可診斷外部定位與原生滑桿的交互。這兩種操作都不代表
+  使用者移動原生滑桿的過程，不能用來驗收第 9.1 節。
 - `position` 定位後即可送 Play。`playing` 在播放中定位。`http` 檢查 App
   的本機 `POST /api/playback/seek` 回應，原生及 Proxy 路由另跑 `HTTPPlayback`。`skip` 驗證
   自動跳段維持精確位置。
@@ -540,10 +592,6 @@ App 的 Debug case `ProxySeekLanding` 使用可見時間碼、已查驗關鍵幀
   AVPlayer 與 Server 各自相對呈現時鐘的最大差距都須在 0.3 秒內。
 - `--proxy-landing-rewinds=N` 在步驟後等待 N 次遙控器左鍵及一次右鍵。
   N 為 10 時省略右鍵，最後一段觀察 30 秒。每次輸入須恰好新增一代。
-- 暫停選點對照使用 `position:7:6,hold:37:36` 及 `--proxy-landing-rewinds=1`。
-  分別驗證直接按左、按上再按下後按左，兩者都按播放確認。對照
-  `navigation-target-received` 的 `old`、`target` 和滑桿截圖。方向正確仍須
-  另查是否從實際落點後退約 10 秒。
 
 原有 `Aether770Integration` 按請求秒數判定定位精度。若 7 秒落到 6 秒，
 仍會觸發其嚴格小於 1 秒的檢查。此結果須與三個時鐘能否對齊分開記錄。

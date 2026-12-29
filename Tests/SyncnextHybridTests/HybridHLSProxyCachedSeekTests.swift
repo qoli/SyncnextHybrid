@@ -2,6 +2,87 @@ import XCTest
 @testable import SyncnextHybrid
 
 final class HybridHLSProxyCachedSeekTests: XCTestCase {
+    func testAVKitKeepsSelectedWindowUntilPlaybackThenRebasesOnceInEitherDirection() {
+        for actual in [34.0, 40.0] {
+            var authority = makeAuthority()
+            let generation = authority.seek(to: 37, uptime: 1)
+            XCTAssertTrue(authority.acknowledgeSeekResponse(
+                generation: generation, renderedTime: actual, origin: .avKit, uptime: 2
+            ))
+            XCTAssertEqual(authority.snapshot(uptime: 3).currentTime, 37)
+            XCTAssertFalse(authority.recordResolvedSegment(Int(actual), requestGeneration: generation, uptime: 3))
+            XCTAssertFalse(authority.alignAfterResume(
+                generation: generation, clocks: .init(client: 37.1, presentation: actual + 0.1), uptime: 4
+            ))
+            XCTAssertTrue(authority.recordResolvedSegment(37, requestGeneration: generation, uptime: 5))
+            XCTAssertFalse(authority.alignAfterResume(
+                generation: generation, clocks: .init(client: 37.2, presentation: actual + 0.1), uptime: 5.2
+            ))
+            XCTAssertTrue(authority.alignAfterResume(
+                generation: generation, clocks: .init(client: 37.5, presentation: actual + 0.4), uptime: 5.5
+            ))
+            XCTAssertFalse(authority.alignAfterResume(
+                generation: generation, clocks: .init(client: 39, presentation: actual + 3), uptime: 6
+            ))
+            let resumed = authority.snapshot(uptime: 6.5)
+            XCTAssertEqual(resumed.currentTime, actual + 1.4, accuracy: 0.0001)
+            XCTAssertEqual(resumed.resolvedSegmentIndices, [37])
+            XCTAssertFalse(resumed.awaitingResumedLanding)
+            XCTAssertEqual(resumed.rate, 1)
+            XCTAssertEqual(resumed.seekGeneration, generation)
+        }
+    }
+
+    func testAVKitCachedSeekCannotRebaseWhilePausedHeldOrOnStaleEvidence() {
+        var authority = makeAuthority()
+        let generation = authority.seek(to: 23, uptime: 1)
+        XCTAssertTrue(authority.recordClientSeekLanding(
+            generation: generation, position: 23, loadedRanges: [22..<25], uptime: 1
+        ))
+        XCTAssertTrue(authority.acknowledgeSeekResponse(
+            generation: generation, renderedTime: 22, origin: .avKit, uptime: 1
+        ))
+        XCTAssertEqual(authority.snapshot(uptime: 1).phase, .playing)
+        let first = HybridProxyRunningClocks(client: 23.1, presentation: 22.1)
+        let next = HybridProxyRunningClocks(client: 23.2, presentation: 22.2)
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: first, uptime: 1.1))
+        authority.setRate(0, uptime: 1.1)
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: next, uptime: 2))
+        XCTAssertEqual(authority.snapshot(uptime: 3).currentTime, 23.1, accuracy: 0.0001)
+        authority.setRate(1, uptime: 3)
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: first, uptime: 3.1))
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: nil, uptime: 3.2))
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: next, uptime: 3.3))
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: next, uptime: 3.4))
+        for time in [Double.nan, .infinity, -1, 21.9, 90] {
+            XCTAssertFalse(authority.alignAfterResume(
+                generation: generation, clocks: .init(client: 23.3, presentation: time), uptime: 3.5
+            ))
+        }
+        let newer = authority.seek(to: 23, uptime: 4)
+        XCTAssertTrue(authority.acknowledgeSeekResponse(
+            generation: newer, renderedTime: 23, origin: .avKit, uptime: 4
+        ))
+        XCTAssertTrue(authority.recordResolvedSegment(23, requestGeneration: newer, uptime: 4))
+        XCTAssertFalse(authority.alignAfterResume(generation: generation, clocks: next, uptime: 4.2))
+        XCTAssertFalse(authority.snapshot(uptime: 4.3).awaitingResumedLanding)
+        XCTAssertEqual(authority.snapshot(uptime: 4.3).currentTime, 23.3, accuracy: 0.0001)
+    }
+
+    func testTerminalMaterialDiscardsPendingAVKitAlignment() {
+        for phase in [HybridHLSProxySupplyPhase.ended, .failed("decode")] {
+            var authority = makeAuthority()
+            let generation = authority.seek(to: 23, uptime: 1)
+            XCTAssertTrue(authority.acknowledgeSeekResponse(
+                generation: generation, renderedTime: 22, origin: .avKit, uptime: 1
+            ))
+            XCTAssertTrue(authority.recordResolvedSegment(23, requestGeneration: generation, uptime: 1))
+            XCTAssertTrue(authority.snapshot(uptime: 1).awaitingResumedLanding)
+            authority.update(material: .init(phase: phase, bufferedThrough: 23), uptime: 1.1)
+            XCTAssertFalse(authority.snapshot(uptime: 2).awaitingResumedLanding)
+        }
+    }
+
     func testOnlyTheLandedWindowCanReleaseThisGeneration() {
         var authority = makeAuthority()
         let generation = authority.seek(to: 15, uptime: 1)

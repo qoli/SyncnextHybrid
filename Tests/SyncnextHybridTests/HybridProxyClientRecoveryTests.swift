@@ -1,31 +1,27 @@
-import CoreMedia
 import XCTest
 @testable import SyncnextHybrid
 
 final class HybridProxyClientRecoveryTests: XCTestCase {
-    func testDirectPlayCanOnlyResumeTheConfirmedPausedGeneration() {
-        let position = CMTime(value: 7_401_869, timescale: 1_000_000)
-        let reported = CMTime(value: 7_401, timescale: 1_000)
-        var selection = HybridProxyPausedSelection(generation: 5, landing: position)
-        XCTAssertFalse(selection.shouldResume(generation: 5, from: reported))
-        selection.observe(isPlay: true)
-        XCTAssertTrue(selection.shouldResume(generation: 5, from: reported))
-        XCTAssertFalse(selection.shouldResume(generation: 6, from: reported))
-        XCTAssertFalse(selection.shouldResume(generation: 5, from: CMTime(value: 7_402, timescale: 1_000)))
-        XCTAssertFalse(selection.shouldResume(generation: 5, from: .invalid))
-        selection.observe(isPlay: false)
-        XCTAssertFalse(selection.shouldResume(generation: 5, from: reported))
-    }
-
-    func testScrubbingBeforePlayPreservesAVKitNavigationEvenAtTheOldPosition() {
-        let position = CMTime(value: 36_000, timescale: 1_000)
-        var selection = HybridProxyPausedSelection(generation: 2, landing: position)
-        selection.observe(isPlay: false)
-        selection.observe(isPlay: true)
-        XCTAssertFalse(selection.shouldResume(generation: 2, from: position))
-    }
-
     private var recovery = HybridProxyClientRecovery.idle
+
+    func testWillResumeOnlyCompletesItsOwnAVKitSelection() {
+        let navigation = HybridProxyNavigation(generation: 2, oldTime: 61.807, targetTime: 41.808)
+        XCTAssertTrue(navigation.matchesAVKitResume(from: 61.807, to: 41.806))
+        XCTAssertFalse(navigation.matchesAVKitResume(from: 51.807, to: 41.806))
+        XCTAssertFalse(navigation.matchesAVKitResume(from: 61.807, to: 31.806))
+        XCTAssertFalse(navigation.matchesAVKitResume(from: .nan, to: 41.806))
+        let programmatic = HybridProxyNavigation(
+            generation: 3, oldTime: 61.807, targetTime: 41.808, origin: .programmatic
+        )
+        XCTAssertFalse(programmatic.matchesAVKitResume(from: 61.807, to: 41.808))
+    }
+
+    func testSmallClockDifferencesDoNotRestartTheCarrier() {
+        for offset in [-0.25, -0.14, 0, 0.14, 0.25] {
+            let clocks = HybridProxyRunningClocks(client: 12 + offset, presentation: 12)
+            XCTAssertEqual(clocks.requiresClientSeek, abs(offset) >= 0.25)
+        }
+    }
 
     private func sample(
         _ uptime: Double, _ lag: Double, waiting: Bool = false, generation: UInt64 = 6,

@@ -110,6 +110,18 @@ struct HybridHLSTimelineState: Equatable {
     let rate: Float
     let seekGeneration: UInt64
     let resolvedSegmentIndices: [Int]
+    let awaitingResumedLanding: Bool
+}
+
+/// A sample is eligible only while the client and the presentation timebase
+/// are both running. It never substitutes AVPlayer's time for the Server's.
+struct HybridProxyRunningClocks {
+    let client: Double
+    let presentation: Double
+
+    // A new HLS seek itself costs about a quarter second of preroll on
+    // Apple TV. Always align the Server, but keep a closer client running.
+    var requiresClientSeek: Bool { abs(presentation - client) >= 0.25 }
 }
 
 enum HybridHLSTimelineEvent: Equatable {
@@ -137,6 +149,12 @@ struct HybridHLSTimelineAuthority {
     private var pendingSeekGeneration: UInt64?
     private var seekResponseGeneration: UInt64?
     private var clientLandingGeneration: UInt64?
+    private struct ResumedLanding {
+        let selected: Double
+        let rendered: Double
+        var previous: HybridProxyRunningClocks?
+    }
+    private var resumedLanding: ResumedLanding?
     private var materialPhase: HybridHLSProxySupplyPhase = .flowing
     private var ready = false
     private var lastUptime: TimeInterval
@@ -162,6 +180,7 @@ struct HybridHLSTimelineAuthority {
     ) {
         advance(to: uptime)
         rate = max(0, newRate)
+        if rate == 0 { resumedLanding?.previous = nil }
     }
 
     mutating func seek(
@@ -174,6 +193,7 @@ struct HybridHLSTimelineAuthority {
         pendingSeekGeneration = seekGeneration
         seekResponseGeneration = nil
         clientLandingGeneration = nil
+        resumedLanding = nil
         resolvedSegmentIndices.removeAll(keepingCapacity: true)
         currentTime = min(duration, max(0, seconds))
         if let resumeRate {
@@ -190,22 +210,54 @@ struct HybridHLSTimelineAuthority {
     mutating func acknowledgeSeekResponse(
         generation: UInt64,
         renderedTime: Double? = nil,
+        origin: HybridProxyNavigation.Origin = .programmatic,
         uptime: TimeInterval
     ) -> Bool {
         guard pendingSeekGeneration == generation, seekResponseGeneration == nil else { return false }
         if let renderedTime {
             guard renderedTime.isFinite, (0...duration).contains(renderedTime) else { return false }
-            // A programmatic position has not issued a client seek yet. Bind
-            // this generation to the landed picture before admitting evidence
-            // for the final destination. Rate and material state stay intact.
-            currentTime = renderedTime
-            clientLandingGeneration = nil
+            switch origin {
+            case .avKit:
+                // The native seek already targets the selection. Keep its
+                // segment window and any early cache evidence valid.
+                if renderedTime != currentTime {
+                    resumedLanding = ResumedLanding(selected: currentTime, rendered: renderedTime)
+                }
+            case .programmatic:
+                // The client has not received a destination yet.
+                currentTime = renderedTime
+                clientLandingGeneration = nil
+            }
         }
         advance(to: uptime)
         seekResponseGeneration = generation
         if clientLandingGeneration == generation {
             pendingSeekGeneration = nil
         }
+        return true
+    }
+
+    /// Commit the live position once, after both sides have resumed. Using
+    /// the original keyframe here would undo time already played. No new
+    /// generation, rate change or renderer navigation is involved.
+    mutating func alignAfterResume(
+        generation: UInt64, clocks: HybridProxyRunningClocks?, uptime: TimeInterval
+    ) -> Bool {
+        guard generation == seekGeneration, let landing = resumedLanding else { return false }
+        advance(to: uptime)
+        guard phase == .playing, let clocks,
+              clocks.client.isFinite, clocks.presentation.isFinite,
+              clocks.client >= landing.selected, clocks.client < duration,
+              clocks.presentation >= landing.rendered, clocks.presentation < duration else {
+            resumedLanding?.previous = nil
+            return false
+        }
+        resumedLanding?.previous = clocks
+        guard let previous = landing.previous,
+              clocks.client > previous.client,
+              clocks.presentation > previous.presentation else { return false }
+        currentTime = clocks.presentation
+        resumedLanding = nil
         return true
     }
 
@@ -242,6 +294,7 @@ struct HybridHLSTimelineAuthority {
         currentTime = duration
         rate = 0
         pendingSeekGeneration = nil
+        resumedLanding = nil
         materialPhase = .ended
         lastUptime = uptime
         return true
@@ -282,9 +335,16 @@ struct HybridHLSTimelineAuthority {
     ) {
         advance(to: uptime)
         materialPhase = material.phase
-        if case .failed = materialPhase, pendingSeekGeneration != nil {
-            pendingSeekGeneration = nil
-            rate = 0
+        if phase != .playing { resumedLanding?.previous = nil }
+        switch materialPhase {
+        case .ended, .failed:
+            resumedLanding = nil
+            if case .failed = materialPhase, pendingSeekGeneration != nil {
+                pendingSeekGeneration = nil
+                rate = 0
+            }
+        case .flowing, .waiting:
+            break
         }
     }
 
@@ -298,7 +358,8 @@ struct HybridHLSTimelineAuthority {
             duration: duration,
             rate: rate,
             seekGeneration: seekGeneration,
-            resolvedSegmentIndices: resolvedSegmentIndices
+            resolvedSegmentIndices: resolvedSegmentIndices,
+            awaitingResumedLanding: resumedLanding != nil
         )
     }
 
@@ -337,6 +398,7 @@ struct HybridHLSTimelineAuthority {
         if currentTime >= duration {
             materialPhase = .ended
             rate = 0
+            resumedLanding = nil
         }
     }
 }
@@ -702,9 +764,11 @@ final class HybridHLSTimelineProxy {
     /// answers the same operation. The authoritative clock stays waiting
     /// until the Server has HTTP or verified cached-client landing evidence.
     @discardableResult
-    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double? = nil) -> Bool {
+    func acknowledgeSeekResponse(
+        generation: UInt64, renderedTime: Double?, origin: HybridProxyNavigation.Origin
+    ) -> Bool {
         let acknowledged = server.acknowledgeSeekResponse(
-            generation: generation, renderedTime: renderedTime
+            generation: generation, renderedTime: renderedTime, origin: origin
         )
         HybridDiagnosticEmitter.emit(
             "SYNCNEXT_HYBRID_PROXY_DEMAND "
@@ -713,6 +777,11 @@ final class HybridHLSTimelineProxy {
         )
         emitStateIfChanged()
         return acknowledged
+    }
+
+    func alignAfterResume(generation: UInt64, clocks: HybridProxyRunningClocks?) -> Bool {
+        // Called on a state tick. Do not reenter the state handler.
+        server.alignAfterResume(generation: generation, clocks: clocks)
     }
 
     @discardableResult
@@ -998,15 +1067,26 @@ private final class HybridHLSTimelineAuthorityStore:
         return completed
     }
 
-    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double?) -> Bool {
+    func acknowledgeSeekResponse(
+        generation: UInt64, renderedTime: Double?, origin: HybridProxyNavigation.Origin
+    ) -> Bool {
         lock.lock()
         let accepted = authority.acknowledgeSeekResponse(
             generation: generation,
             renderedTime: renderedTime,
+            origin: origin,
             uptime: ProcessInfo.processInfo.systemUptime
         )
         lock.unlock()
         return accepted
+    }
+
+    func alignAfterResume(generation: UInt64, clocks: HybridProxyRunningClocks?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return authority.alignAfterResume(
+            generation: generation, clocks: clocks, uptime: ProcessInfo.processInfo.systemUptime
+        )
     }
 
     func recordClientSeekLanding(
@@ -1195,13 +1275,26 @@ private final class HybridHLSProxyServer: @unchecked Sendable {
         return generation
     }
 
-    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double?) -> Bool {
+    func acknowledgeSeekResponse(
+        generation: UInt64, renderedTime: Double?, origin: HybridProxyNavigation.Origin
+    ) -> Bool {
         // Commit the clock first. Releasing the condition wakes segment
         // workers immediately, and they must see the same landed playhead.
-        guard authority.acknowledgeSeekResponse(generation: generation, renderedTime: renderedTime) else {
+        guard authority.acknowledgeSeekResponse(
+            generation: generation, renderedTime: renderedTime, origin: origin
+        ) else {
             return false
         }
-        return supply.acknowledgeSeekResponse(generation: generation, renderedTime: renderedTime)
+        return supply.acknowledgeSeekResponse(
+            generation: generation, renderedTime: origin == .programmatic ? renderedTime : nil
+        )
+    }
+
+    func alignAfterResume(generation: UInt64, clocks: HybridProxyRunningClocks?) -> Bool {
+        guard authority.alignAfterResume(generation: generation, clocks: clocks),
+              let clocks else { return false }
+        supply.updatePlayhead(clocks.presentation)
+        return true
     }
 
     func recordClientSeekLanding(

@@ -86,7 +86,7 @@ final class HybridSeekTransportTests: XCTestCase {
 
     func testExactAndNativePathsDoNotAdoptAProxyLanding() async throws {
         let paths: [(HybridProxyNavigation.Origin?, HybridPlaybackSeekIntent)] = [
-            (.avKit, .position), (.programmatic, .automaticSkip), (nil, .position),
+            (.programmatic, .automaticSkip), (nil, .position), (nil, .automaticSkip),
         ]
         for (origin, intent) in paths {
             let engine = RecordingSeekEngine()
@@ -97,7 +97,7 @@ final class HybridSeekTransportTests: XCTestCase {
                     return .preserveTransport
                 }
             )
-            XCTAssertEqual(engine.exactSeeks, [origin != nil])
+            XCTAssertEqual(engine.exactSeeks, [intent == .automaticSkip])
         }
     }
 
@@ -142,6 +142,7 @@ final class HybridSeekTransportTests: XCTestCase {
         let engine = RecordingSeekEngine()
         let timeline = SeekTimeline(rate: 0)
         let target = 39.765
+        engine.landingOffset = 40 - target
         let generation = timeline.begin(to: target, resumeRate: 1.5)
 
         XCTAssertEqual(timeline.state.rate, 1.5)
@@ -153,23 +154,37 @@ final class HybridSeekTransportTests: XCTestCase {
             isCurrent: { timeline.isCurrent(generation) },
             acceptLanding: {
                 XCTAssertEqual(engine.commands, [.seek(target)])
-                return timeline.accept($0, generation: generation)
+                XCTAssertEqual($0.renderer?.time, 40)
+                return timeline.accept($0, generation: generation, origin: .avKit)
             }
         )
 
         XCTAssertEqual(engine.commands, [.seek(target), .rate(1.5), .play])
-        XCTAssertEqual(engine.exactSeeks, [true])
+        XCTAssertEqual(engine.exactSeeks, [false])
         XCTAssertEqual(timeline.state.phase, .playing)
+        XCTAssertEqual(timeline.state.currentTime, target)
+        XCTAssertTrue(timeline.state.awaitingResumedLanding)
+        XCTAssertFalse(timeline.authority.alignAfterResume(
+            generation: generation, clocks: .init(client: target + 0.1, presentation: 40.1), uptime: 0.1
+        ))
+        XCTAssertTrue(timeline.authority.alignAfterResume(
+            generation: generation, clocks: .init(client: target + 0.4, presentation: 40.4), uptime: 0.3
+        ))
+        let aligned = timeline.authority.snapshot(uptime: 0.3)
+        XCTAssertEqual(aligned.currentTime, 40.4)
+        XCTAssertEqual(aligned.rate, 1.5)
+        XCTAssertEqual(aligned.seekGeneration, generation)
+        XCTAssertEqual(engine.commands, [.seek(target), .rate(1.5), .play])
     }
 
-    func testAVKitRewindAndForwardUseExactPositionWithoutChangingTailIntent() async throws {
+    func testAVKitRewindAndForwardAllowKeyframesWithoutChangingTailIntent() async throws {
         let engine = RecordingSeekEngine()
         for target in [63.912, 53.911, 44.111, 34.111, 47.708, engine.duration] {
             let result = try await HybridSeekTransport.perform(
                 engine: engine, target: target, intent: .position, proxyOrigin: .avKit,
                 isCurrent: { true }, acceptLanding: { _ in .preserveTransport }
             )
-            XCTAssertEqual(engine.exactSeeks.last, true)
+            XCTAssertEqual(engine.exactSeeks.last, false)
             XCTAssertEqual(result, target == engine.duration ? .parked : HybridSeekEndDisposition.none)
         }
     }
@@ -502,10 +517,11 @@ private final class SeekTimeline {
 
     func accept(
         _ landing: HybridSeekTransport.Landing,
-        generation: UInt64
+        generation: UInt64,
+        origin: HybridProxyNavigation.Origin = .programmatic
     ) -> HybridSeekTransport.Completion {
         guard authority.acknowledgeSeekResponse(
-            generation: generation, renderedTime: landing.renderer?.time, uptime: 0
+            generation: generation, renderedTime: landing.renderer?.time, origin: origin, uptime: 0
         ) else { return .superseded }
         let disposition = landing.disposition
         switch disposition {
