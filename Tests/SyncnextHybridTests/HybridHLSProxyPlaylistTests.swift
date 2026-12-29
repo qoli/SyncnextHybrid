@@ -267,6 +267,7 @@ final class HybridHLSProxyPlaylistTests: XCTestCase {
         let seekWaiting = authority.snapshot(uptime: 113)
         XCTAssertEqual(seekWaiting.phase, .waitingToPlay)
         XCTAssertEqual(seekWaiting.currentTime, 913)
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: 1, uptime: 108))
         XCTAssertTrue(
             authority.recordResolvedSegment(
                 913,
@@ -314,6 +315,7 @@ final class HybridHLSProxyPlaylistTests: XCTestCase {
         let latestStillWaiting = authority.snapshot(uptime: 135)
         XCTAssertEqual(latestStillWaiting.phase, .waitingToPlay)
         XCTAssertEqual(latestStillWaiting.currentTime, 60, accuracy: 0.001)
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: 3, uptime: 135))
         XCTAssertTrue(
             authority.recordResolvedSegment(
                 60,
@@ -338,6 +340,7 @@ final class HybridHLSProxyPlaylistTests: XCTestCase {
         authority.setRate(1, uptime: 100)
 
         XCTAssertEqual(authority.seek(to: 1_055.79, uptime: 102), 1)
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: 1, uptime: 102))
         XCTAssertFalse(
             authority.recordResolvedSegment(
                 5,

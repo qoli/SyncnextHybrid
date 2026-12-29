@@ -2,6 +2,73 @@ import XCTest
 @testable import SyncnextHybrid
 
 final class HybridHLSProxyCachedSeekTests: XCTestCase {
+    func testOnlyTheLandedWindowCanReleaseThisGeneration() {
+        var authority = makeAuthority()
+        let generation = authority.seek(to: 15, uptime: 1)
+        XCTAssertFalse(authority.recordResolvedSegment(15, requestGeneration: generation, uptime: 2))
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: generation, renderedTime: 12, uptime: 3))
+        XCTAssertEqual(authority.snapshot(uptime: 6).currentTime, 12)
+        XCTAssertEqual(authority.snapshot(uptime: 6).phase, .waitingToPlay)
+        XCTAssertFalse(authority.acknowledgeSeekResponse(generation: generation, renderedTime: 15, uptime: 6))
+        XCTAssertFalse(authority.recordResolvedSegment(15, requestGeneration: generation, uptime: 7))
+        XCTAssertTrue(authority.recordResolvedSegment(12, requestGeneration: generation, uptime: 8))
+        XCTAssertEqual(authority.snapshot(uptime: 9).currentTime, 13)
+        XCTAssertEqual(authority.snapshot(uptime: 9).resolvedSegmentIndices, [12])
+        XCTAssertFalse(authority.acknowledgeSeekResponse(generation: generation, renderedTime: 12, uptime: 9))
+    }
+
+    func testAdjustedSeekRequiresFreshClientEvidenceAndKeepsLatestPause() {
+        var authority = makeAuthority()
+        let generation = authority.seek(to: 7, uptime: 1)
+        XCTAssertTrue(authority.recordClientSeekLanding(
+            generation: generation, position: 7, loadedRanges: [6..<10], uptime: 2
+        ))
+        authority.setRate(0, uptime: 3)
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: generation, renderedTime: 6, uptime: 4))
+        XCTAssertEqual(authority.snapshot(uptime: 5).phase, .paused)
+        XCTAssertEqual(authority.snapshot(uptime: 5).currentTime, 6)
+        authority.setRate(1.5, uptime: 5)
+        XCTAssertEqual(authority.snapshot(uptime: 6).phase, .waitingToPlay)
+        XCTAssertTrue(authority.recordClientSeekLanding(
+            generation: generation, position: 6, loadedRanges: [6..<10], uptime: 7
+        ))
+        XCTAssertEqual(authority.snapshot(uptime: 8).currentTime, 7.5)
+        XCTAssertEqual(authority.snapshot(uptime: 8).resolvedSegmentIndices, [])
+    }
+
+    func testOldOrInvalidRendererResponsesCannotReplaceTheNewPlayhead() {
+        var authority = makeAuthority()
+        let old = authority.seek(to: 7.4, uptime: 1)
+        let current = authority.seek(to: 7.4, uptime: 2)
+        XCTAssertFalse(authority.acknowledgeSeekResponse(generation: old, renderedTime: 6, uptime: 3))
+        for value: Double in [-1, .nan, .infinity, 90.1] {
+            XCTAssertFalse(authority.acknowledgeSeekResponse(generation: current, renderedTime: value, uptime: 3))
+            XCTAssertEqual(authority.snapshot(uptime: 3).currentTime, 7.4)
+        }
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: current, renderedTime: 8, uptime: 4))
+        XCTAssertTrue(authority.completeSeek(generation: current, uptime: 5))
+        XCTAssertFalse(authority.acknowledgeSeekResponse(generation: current, renderedTime: 6, uptime: 6))
+        XCTAssertEqual(authority.snapshot(uptime: 6).currentTime, 90)
+        XCTAssertEqual(authority.snapshot(uptime: 6).phase, .ended)
+    }
+
+    func testFailedSeekDoesNotAdvanceOrTakeLateEvidence() {
+        var authority = makeAuthority()
+        let generation = authority.seek(to: 7, uptime: 1)
+        authority.update(material: .init(phase: .failed("stalled"), bufferedThrough: 0), uptime: 2)
+        XCTAssertEqual(authority.snapshot(uptime: 3).phase, .failed("stalled"))
+        XCTAssertEqual(authority.snapshot(uptime: 3).rate, 0)
+        XCTAssertFalse(authority.acknowledgeSeekResponse(generation: generation, renderedTime: 6, uptime: 4))
+        XCTAssertFalse(authority.recordClientSeekLanding(
+            generation: generation, position: 7, loadedRanges: [6..<10], uptime: 5
+        ))
+        let next = authority.seek(to: 7.4, resumeRate: 1, uptime: 6)
+        authority.update(material: .init(phase: .flowing, bufferedThrough: 15), uptime: 7)
+        XCTAssertTrue(authority.acknowledgeSeekResponse(generation: next, renderedTime: 8, uptime: 8))
+        XCTAssertTrue(authority.recordResolvedSegment(8, requestGeneration: next, uptime: 9))
+        XCTAssertEqual(authority.snapshot(uptime: 10).currentTime, 9)
+    }
+
     func testCachedRepeatUnblocksClockWithoutInventingAResolvedSegment() {
         var authority = makeAuthority()
         let first = authority.seek(to: 37, uptime: 1)

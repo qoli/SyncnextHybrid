@@ -189,13 +189,21 @@ struct HybridHLSTimelineAuthority {
     @discardableResult
     mutating func acknowledgeSeekResponse(
         generation: UInt64,
+        renderedTime: Double? = nil,
         uptime: TimeInterval
     ) -> Bool {
+        guard pendingSeekGeneration == generation, seekResponseGeneration == nil else { return false }
+        if let renderedTime {
+            guard renderedTime.isFinite, (0...duration).contains(renderedTime) else { return false }
+            // A programmatic position has not issued a client seek yet. Bind
+            // this generation to the landed picture before admitting evidence
+            // for the final destination. Rate and material state stay intact.
+            currentTime = renderedTime
+            clientLandingGeneration = nil
+        }
         advance(to: uptime)
-        guard generation == seekGeneration else { return false }
         seekResponseGeneration = generation
-        if pendingSeekGeneration == generation,
-           clientLandingGeneration == generation {
+        if clientLandingGeneration == generation {
             pendingSeekGeneration = nil
         }
         return true
@@ -249,6 +257,7 @@ struct HybridHLSTimelineAuthority {
             return false
         }
         if pendingSeekGeneration != nil {
+            guard seekResponseGeneration == requestGeneration else { return false }
             let segmentStart = Double(index)
                 * HybridHLSProxyPlaylist.segmentDuration
             guard abs(segmentStart - currentTime)
@@ -273,6 +282,10 @@ struct HybridHLSTimelineAuthority {
     ) {
         advance(to: uptime)
         materialPhase = material.phase
+        if case .failed = materialPhase, pendingSeekGeneration != nil {
+            pendingSeekGeneration = nil
+            rate = 0
+        }
     }
 
     mutating func snapshot(
@@ -500,6 +513,7 @@ final class HybridHLSTimelineProxy {
     private var stateTimer: Timer?
     private var eventHandler: (@MainActor (HybridHLSTimelineEvent) -> Void)?
     private var lastEmittedState: HybridHLSTimelineState?
+    private var seekFailed = false
 
     init(
         duration: Double,
@@ -610,7 +624,17 @@ final class HybridHLSTimelineProxy {
     }
 
     func update(material: HybridHLSProxyMaterial) {
+        // A pause notification after an unsuccessful seek carries no
+        // evidence that the renderer reached the requested position.
+        guard !seekFailed else { return }
         server.update(material: material)
+        emitStateIfChanged()
+    }
+
+    func failSeek(generation: UInt64, message: String) {
+        guard generation == state.seekGeneration else { return }
+        seekFailed = true
+        server.update(material: HybridHLSProxyMaterial(phase: .failed(message), bufferedThrough: 0))
         emitStateIfChanged()
     }
 
@@ -648,9 +672,8 @@ final class HybridHLSTimelineProxy {
         emitStateIfChanged()
     }
 
-    /// Moves the authoritative HLS demand window before AVPlayer asks for
-    /// the destination segment. Aether still decides whether that material
-    /// is available through `bufferedThrough`; it does not choose the time.
+    /// Reserves the HLS demand window. For an ordinary position the renderer
+    /// can refine it once, before the client receives its destination.
     @discardableResult
     func prepareSeek(
         to seconds: Double,
@@ -659,6 +682,7 @@ final class HybridHLSTimelineProxy {
     ) -> UInt64 {
         let target = min(state.duration, max(0, seconds))
         let generation = server.seekTimeline(to: target, resumeRate: resumeRate)
+        seekFailed = false
         server.updatePlayhead(target)
         HybridDiagnosticEmitter.emit(
             "SYNCNEXT_HYBRID_PROXY_DEMAND "
@@ -678,9 +702,9 @@ final class HybridHLSTimelineProxy {
     /// answers the same operation. The authoritative clock stays waiting
     /// until the Server has HTTP or verified cached-client landing evidence.
     @discardableResult
-    func acknowledgeSeekResponse(generation: UInt64) -> Bool {
+    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double? = nil) -> Bool {
         let acknowledged = server.acknowledgeSeekResponse(
-            generation: generation
+            generation: generation, renderedTime: renderedTime
         )
         HybridDiagnosticEmitter.emit(
             "SYNCNEXT_HYBRID_PROXY_DEMAND "
@@ -778,6 +802,9 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
     func update(material: HybridHLSProxyMaterial) {
         condition.lock()
         phase = material.phase
+        // The failed ticket will not acknowledge. Wake blocked GETs so they
+        // can return the error instead of waiting for a different navigation.
+        if case .failed = phase { pendingSeekGeneration = nil }
         bufferedThrough = max(0, material.bufferedThrough)
         renderedPlaybackTime = material.renderedPlaybackTime
         condition.broadcast()
@@ -802,12 +829,13 @@ private final class HybridHLSProxySupply: @unchecked Sendable {
         condition.unlock()
     }
 
-    func acknowledgeSeekResponse(generation: UInt64) -> Bool {
+    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double?) -> Bool {
         condition.lock()
         guard pendingSeekGeneration == generation else {
             condition.unlock()
             return false
         }
+        if let renderedTime { playhead = renderedTime }
         pendingSeekGeneration = nil
         condition.broadcast()
         condition.unlock()
@@ -970,10 +998,11 @@ private final class HybridHLSTimelineAuthorityStore:
         return completed
     }
 
-    func acknowledgeSeekResponse(generation: UInt64) -> Bool {
+    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double?) -> Bool {
         lock.lock()
         let accepted = authority.acknowledgeSeekResponse(
             generation: generation,
+            renderedTime: renderedTime,
             uptime: ProcessInfo.processInfo.systemUptime
         )
         lock.unlock()
@@ -1166,14 +1195,13 @@ private final class HybridHLSProxyServer: @unchecked Sendable {
         return generation
     }
 
-    func acknowledgeSeekResponse(generation: UInt64) -> Bool {
-        // Aether's response makes the destination material eligible for
-        // release. Landing can already be confirmed from AVPlayer's cache;
-        // otherwise the Server still waits for its first resolved segment.
-        guard supply.acknowledgeSeekResponse(generation: generation) else {
+    func acknowledgeSeekResponse(generation: UInt64, renderedTime: Double?) -> Bool {
+        // Commit the clock first. Releasing the condition wakes segment
+        // workers immediately, and they must see the same landed playhead.
+        guard authority.acknowledgeSeekResponse(generation: generation, renderedTime: renderedTime) else {
             return false
         }
-        return authority.acknowledgeSeekResponse(generation: generation)
+        return supply.acknowledgeSeekResponse(generation: generation, renderedTime: renderedTime)
     }
 
     func recordClientSeekLanding(

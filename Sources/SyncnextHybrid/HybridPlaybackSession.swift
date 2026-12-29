@@ -169,6 +169,14 @@ public final class HybridPlaybackSession:
         )
     }
 
+    /// Independent clocks sampled without a published snapshot's update delay.
+    @_spi(SmokeTesting)
+    public var proxyClockObservation: (server: Double, presentation: Double?, held: Bool)? {
+        guard let proxyContext, avPlayer === proxyContext.player else { return nil }
+        let presentation = sourcePresentationTime
+        return (proxyContext.timeline.state.currentTime, presentation.isFinite ? presentation : nil, engine.isClockHeld)
+    }
+
     /// Reads upstream presentation evidence for the mounted acceptance surface.
     @_spi(SmokeTesting)
     public func hasRenderedVideoFrame() async -> Bool {
@@ -272,7 +280,16 @@ public final class HybridPlaybackSession:
         return proxyNavigationTasks[proxyContext.timeline.state.seekGeneration] != nil
     }
     private var completedProxyClientSeekGenerations: Set<UInt64> = []
-    private var pendingProxyClientSeekGeneration: UInt64?
+    private var pendingProxyClientSeek: HybridProxyNavigation? {
+        willSet {
+            // Replacement, cancellation, route changes and stop all end the
+            // previous observation. Only its own successful callback yields.
+            proxyClientCompletion?.finish()
+            proxyClientCompletion = nil
+        }
+    }
+    private var proxyClientCompletion: AsyncStream<Void>.Continuation?
+    private let proxyResumeInput = HybridProxyResumeInput()
     private var proxyClientRecovery = HybridProxyClientRecovery.idle
     private var proxySeekStability: HybridProxySeekStability?
     private struct PendingServerSeekContext {
@@ -626,6 +643,7 @@ public final class HybridPlaybackSession:
         controller.transportBarCustomMenuItems = previousCustomMenuItems
         controller.delegate = previousControllerDelegate
         controller.player = nil
+        proxyResumeInput.reset()
         attachedController = nil
         previousControllerDelegate = nil
         previousCustomMenuItems = []
@@ -667,6 +685,16 @@ public final class HybridPlaybackSession:
             0,
             min(targetTime.seconds, proxyContext.duration)
         )
+        let state = proxyContext.timeline.state
+        if proxyResumeInput.consumePlay(generation: state.seekGeneration, from: oldTime), state.rate == 0 {
+            // AVKit will apply Play. Let its rate observation resume this
+            // generation without sending the retained scrub position to Aether.
+            proxyDiagnostics(
+                "paused-selection-resubmitted", "generation=\(state.seekGeneration)",
+                "selection=\(targetTime.seconds)", "landing=\(oldTime.seconds)"
+            )
+            return oldTime
+        }
         endDisposition = .none
         // AVKit asks where to resume before it seeks the client. Its observed
         // rate may already be zero while scrubbing. Capture the selected
@@ -678,7 +706,6 @@ public final class HybridPlaybackSession:
             resumeRate: resumeRate,
             emitsSeekRequest: false
         )
-        pendingProxyClientSeekGeneration = generation
         proxyDiagnostics(
             "avkit-seek-projected",
             "generation=\(generation)",
@@ -708,8 +735,9 @@ public final class HybridPlaybackSession:
               let proxyContext else {
             return
         }
-        // Completion observation only. The operation was already accepted in
-        // timeToSeekAfterUserNavigatedFrom, before AVKit began its HLS seek.
+        // A delegate callback must never complete a later programmatic seek.
+        // That operation has its own AVPlayer completion with the generation.
+        guard let navigation = pendingProxyClientSeek, navigation.origin == .avKit else { return }
         proxyDiagnostics(
             "navigation-will-resume",
             "old=\(oldTime.seconds)",
@@ -717,9 +745,7 @@ public final class HybridPlaybackSession:
             "serverGeneration=\(proxyContext.timeline.state.seekGeneration)",
             "serverPhase=\(proxyContext.timeline.state.phase)"
         )
-        markAVKitProxyClientSeekCompleted(
-            generation: proxyContext.timeline.state.seekGeneration
-        )
+        markAVKitProxyClientSeekCompleted(generation: navigation.generation)
     }
 
     public func play() {
@@ -774,6 +800,19 @@ public final class HybridPlaybackSession:
         try await navigate(to: seconds, intent: intent, replayRate: nil)
     }
 
+    /// A caller returning AVPlayer information can wait for the corresponding
+    /// client seek. Ordinary playback controls must remain free to send Play
+    /// while a paused HLS client is still waiting for forward material.
+    public func seek(
+        to seconds: Double,
+        intent: HybridPlaybackSeekIntent,
+        waitForProxyClient: Bool
+    ) async throws {
+        try await navigate(
+            to: seconds, intent: intent, replayRate: nil, waitForProxyClient: waitForProxyClient
+        )
+    }
+
     /// Replays through the same authoritative navigation as a normal seek.
     /// Aether never owns an independent rewind behind the AVKit timeline.
     public func replay() async throws {
@@ -794,7 +833,8 @@ public final class HybridPlaybackSession:
     private func navigate(
         to seconds: Double,
         intent: HybridPlaybackSeekIntent,
-        replayRate: Float?
+        replayRate: Float?,
+        waitForProxyClient: Bool = false
     ) async throws {
         guard !stopped else {
             throw HybridPlaybackError.sessionStopped
@@ -830,8 +870,8 @@ public final class HybridPlaybackSession:
                 isCurrent: {
                     !self.stopped && generation == self.nativeSeekGeneration
                 },
-                acceptLanding: { disposition in
-                    self.endDisposition = disposition
+                acceptLanding: { landing in
+                    self.endDisposition = landing.disposition
                     if let rate = self.nativePendingRate {
                         return .restoreRate(rate)
                     }
@@ -857,17 +897,29 @@ public final class HybridPlaybackSession:
             intent: intent
         )
         let generation = proxyTimeline.prepareSeek(to: target)
+        let observation = waitForProxyClient ? AsyncStream<Void>.makeStream() : nil
+        if let observation {
+            guard pendingProxyClientSeek?.generation == generation else { throw CancellationError() }
+            proxyClientCompletion = observation.continuation
+        }
         if let replayRate {
             // The generation is already pending, so this rate cannot send
             // Play to a renderer that is still parked at the old endpoint.
             commandProxyRate(replayRate, reason: "public-replay")
         }
-        requestProxyAuthoritySeek(
-            to: target,
-            reason: "public-seek-begin"
-        )
+        // Ordinary positions have no final client destination until Aether
+        // lands. An automatic skip already has an exact destination.
+        if intent == .automaticSkip {
+            requestProxyAuthoritySeek(to: target, generation: generation, reason: "automatic-skip")
+        }
         if let task = proxyNavigationTasks[generation] {
             try await task.value
+        }
+        if let observation {
+            var iterator = observation.stream.makeAsyncIterator()
+            guard await iterator.next() != nil, !stopped, snapshot.route == .avKitProxy,
+                  proxyTimeline.state.seekGeneration == generation else { throw CancellationError() }
+            try Task.checkCancellation()
         }
         publishSnapshot()
     }
@@ -1669,6 +1721,7 @@ public final class HybridPlaybackSession:
         foregroundRecoveryTask = nil
         proxyNavigationTasks.values.forEach { $0.cancel() }
         proxyNavigationTasks.removeAll()
+        pendingProxyClientSeek = nil
         softwareVideoFrameSource?.stop()
         detach()
         engine.stop()
@@ -1926,7 +1979,7 @@ public final class HybridPlaybackSession:
                         == .waitingToPlayAtSpecifiedRate
                     let hasPendingNavigation = self.hasPendingProxyNavigation
                     let hasPendingClientSeek =
-                        self.pendingProxyClientSeekGeneration
+                        self.pendingProxyClientSeek?.generation
                             == proxyContext.timeline.state.seekGeneration
                     guard HybridHLSProxyRateObservationPolicy.shouldAccept(
                         rate: rate,
@@ -1981,10 +2034,12 @@ public final class HybridPlaybackSession:
             return
         }
         if newRoute != .avKitProxy {
+            proxyResumeInput.reset()
             proxyClientRecovery = .idle
             proxySeekStability = nil
             proxyNavigationTasks.values.forEach { $0.cancel() }
             proxyNavigationTasks.removeAll()
+            pendingProxyClientSeek = nil
         }
         if attachedController?.player !== avPlayer {
             attachedController?.player = avPlayer
@@ -2238,7 +2293,7 @@ public final class HybridPlaybackSession:
         let status = player.timeControlStatus
         guard state.phase == .playing, state.rate > 0,
               proxyNavigationTasks[generation] == nil,
-              pendingProxyClientSeekGeneration != generation,
+              pendingProxyClientSeek?.generation != generation,
               !engine.isSeeking, !engine.isClockHeld,
               avPlayer === player, status != .paused else {
             proxyClientRecovery = .idle
@@ -2281,11 +2336,12 @@ public final class HybridPlaybackSession:
 
     private func requestProxyAuthoritySeek(
         to seconds: Double,
+        generation: UInt64,
         reason: String
     ) {
+        guard pendingProxyClientSeek?.generation == generation,
+              proxyTimeline.state.seekGeneration == generation else { return }
         let target = max(0, min(seconds, proxyDuration))
-        let generation = proxyTimeline.state.seekGeneration
-        pendingProxyClientSeekGeneration = generation
         proxyDiagnostics(
             "seek-dispatched",
             "reason=\(reason)",
@@ -2296,20 +2352,10 @@ public final class HybridPlaybackSession:
             "proxyTime=\(proxyPlayer.currentTime().seconds)",
             "serverGeneration=\(proxyTimeline.state.seekGeneration)"
         )
-        // Forward the same authoritative Server operation to the HLS client.
-        // AVPlayer owns its own cancellation semantics; Hybrid adds none.
+        // A half-segment tolerance can independently move a fractional landing.
         proxyPlayer.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: CMTime(
-                seconds:
-                    HybridHLSProxyPlaylist.segmentDuration / 2,
-                preferredTimescale: 600
-            ),
-            toleranceAfter: CMTime(
-                seconds:
-                    HybridHLSProxyPlaylist.segmentDuration / 2,
-                preferredTimescale: 600
-            )
+            to: CMTime(seconds: target, preferredTimescale: 90_000),
+            toleranceBefore: .zero, toleranceAfter: .zero
         ) { [weak self] finished in
             Task { @MainActor in
                 guard let self else {
@@ -2319,8 +2365,8 @@ public final class HybridPlaybackSession:
                     self.markAVKitProxyClientSeekCompleted(
                         generation: generation
                     )
-                } else if self.pendingProxyClientSeekGeneration == generation {
-                    self.pendingProxyClientSeekGeneration = nil
+                } else if self.pendingProxyClientSeek?.generation == generation {
+                    self.pendingProxyClientSeek = nil
                 }
                 self.proxyDiagnostics(
                     "seek-completed",
@@ -2337,22 +2383,28 @@ public final class HybridPlaybackSession:
     private func markAVKitProxyClientSeekCompleted(
         generation: UInt64
     ) {
+        guard !stopped, snapshot.route == .avKitProxy,
+              generation == proxyTimeline.state.seekGeneration,
+              let navigation = pendingProxyClientSeek, navigation.generation == generation else { return }
+        proxyClientCompletion?.yield()
+        pendingProxyClientSeek = nil
         completedProxyClientSeekGenerations.insert(generation)
         if completedProxyClientSeekGenerations.count > 32,
            let oldest = completedProxyClientSeekGenerations.min() {
             completedProxyClientSeekGenerations.remove(oldest)
         }
-        guard generation == proxyTimeline.state.seekGeneration else { return }
         proxyTimeline.recordClientSeekLanding(generation: generation)
-        if pendingProxyClientSeekGeneration == generation {
-            pendingProxyClientSeekGeneration = nil
-        }
         // AVPlayer can echo its pre-seek rate after the renderer has already
         // parked. Completion restores only the Server's transport, never the
         // other way around. Older completions cannot touch a newer operation.
         let rate = proxyTimeline.state.rate
         if rate == 0 {
             proxyPlayer.pause()
+            if navigation.origin == .programmatic, navigation.intent == .position,
+               let controller = attachedController, controller.player === proxyPlayer,
+               let view = controller.viewIfLoaded, view.window != nil {
+                proxyResumeInput.watch(view, generation: generation, landing: proxyPlayer.currentTime())
+            }
         } else {
             proxyPlayer.defaultRate = rate
             proxyPlayer.play()
@@ -2374,6 +2426,7 @@ public final class HybridPlaybackSession:
         if rate == 0 {
             engine.pause()
         } else {
+            proxyResumeInput.reset()
             requestedRate = rate
             // A rate arriving during navigation is intent for its landing,
             // not permission to play the renderer at its previous endpoint.
@@ -2390,6 +2443,8 @@ public final class HybridPlaybackSession:
     private func forwardProxySeekToAether(
         _ navigation: HybridProxyNavigation
     ) {
+        proxyResumeInput.reset()
+        pendingProxyClientSeek = navigation
         proxyClientRecovery = .idle
         proxySeekStability = nil
         proxyDiagnostics(
@@ -2408,15 +2463,16 @@ public final class HybridPlaybackSession:
             do {
                 try await self.runProxyNavigationSeek(navigation)
             } catch {
-                if !Task.isCancelled, !self.stopped,
+                if !Task.isCancelled, !self.stopped, self.snapshot.route == .avKitProxy,
                    navigation.generation == self.proxyTimeline.state.seekGeneration {
+                    self.pendingProxyClientSeek = nil
+                    self.proxyDiagnostics(
+                        "navigation-failed", "generation=\(navigation.generation)", "error=\(error)"
+                    )
                     self.engine.pause()
                     self.proxyPlayer.pause()
-                    self.proxyTimeline.update(
-                        material: HybridHLSProxyMaterial(
-                            phase: .failed(String(describing: error)),
-                            bufferedThrough: self.engine.bufferedPosition
-                        )
+                    self.proxyTimeline.failSeek(
+                        generation: navigation.generation, message: String(describing: error)
                     )
                 }
                 throw error
@@ -2443,17 +2499,33 @@ public final class HybridPlaybackSession:
                 !self.stopped && self.snapshot.route == .avKitProxy
                     && navigation.generation == self.proxyTimeline.state.seekGeneration
             },
-            acceptLanding: { disposition in
-                self.endDisposition = disposition
+            acceptLanding: { landing in
+                let disposition = landing.disposition
+                let position = landing.renderer?.time ?? navigation.targetTime
+                if let renderer = landing.renderer, renderer.time > self.proxyDuration {
+                    throw HybridProxySeekEvents.Failure.invalidLanding(renderer.time)
+                }
                 let acknowledged = self.proxyTimeline.acknowledgeSeekResponse(
-                    generation: navigation.generation
+                    generation: navigation.generation,
+                    renderedTime: landing.renderer?.time
                 )
                 guard acknowledged else { return .superseded }
+                self.endDisposition = disposition
+                if let renderer = landing.renderer {
+                    self.proxyDiagnostics(
+                        "renderer-landing-accepted", "generation=\(navigation.generation)",
+                        "eventID=\(renderer.eventID)", "requested=\(navigation.targetTime)",
+                        "rendered=\(renderer.time)", "server=\(self.proxyTimeline.state.currentTime)"
+                    )
+                    self.requestProxyAuthoritySeek(
+                        to: renderer.time, generation: navigation.generation, reason: "renderer-landing"
+                    )
+                }
                 switch disposition {
                 case .none:
                     self.proxySeekStability = HybridProxySeekStability(
                         generation: navigation.generation,
-                        target: navigation.targetTime
+                        target: position
                     )
                 case .parked:
                     self.commandProxyRate(0, reason: "seek-parked-at-end")
@@ -2490,6 +2562,7 @@ public final class HybridPlaybackSession:
         if rate == 0 {
             proxyPlayer.pause()
         } else {
+            proxyResumeInput.reset()
             proxyPlayer.defaultRate = rate
             proxyPlayer.play()
         }

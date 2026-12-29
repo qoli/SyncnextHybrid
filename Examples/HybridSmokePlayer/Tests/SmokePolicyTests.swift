@@ -231,6 +231,42 @@ final class SmokePolicyTests: XCTestCase {
 
 @MainActor
 final class HybridPlaybackEndNavigationTests: XCTestCase {
+    func testPausedFractionalPositionUpdatesTheClientOncePerGeneration() async throws {
+        let (session, engine) = try await makeSession()
+        defer { session.stop() }
+        session.pause()
+        let initial = try XCTUnwrap(session.hlsProxyServerObservation).seekGeneration
+        for offset in 1...2 {
+            try await session.seek(to: 7.4, intent: .position, waitForProxyClient: true)
+            let generation = initial + UInt64(offset)
+            XCTAssertEqual(session.hlsProxyServerObservation?.seekGeneration, generation)
+            XCTAssertTrue(session.hasAVKitProxyClientCompletedSeek(generation: generation))
+            XCTAssertEqual(session.snapshot.currentTime, 7.4, accuracy: 0.001)
+            XCTAssertEqual(engine.currentTime, 7.4, accuracy: 0.001)
+            XCTAssertEqual(session.avPlayer.currentTime().seconds, 7.4, accuracy: 0.01)
+            XCTAssertEqual(session.avPlayer.rate, 0)
+        }
+    }
+
+    func testRejectedPositionCannotCompleteOrResumeTheClient() async throws {
+        let (session, engine) = try await makeSession()
+        defer { session.stop() }
+        engine.state = .idle
+        do {
+            try await session.seek(to: 7, intent: .position, waitForProxyClient: true)
+            XCTFail("A rejected position must fail")
+        } catch let failure as HybridProxySeekEvents.Failure {
+            XCTAssertEqual(failure, .missingLanding(.rejected(.noActiveSession)))
+        }
+        let generation = try XCTUnwrap(session.hlsProxyServerObservation).seekGeneration
+        XCTAssertFalse(session.hasAVKitProxyClientCompletedSeek(generation: generation))
+        guard case .failed = session.snapshot.phase else {
+            return XCTFail("Unexpected phase \(session.snapshot.phase)")
+        }
+        XCTAssertEqual(session.snapshot.rate, 0)
+        XCTAssertEqual(session.avPlayer.rate, 0)
+    }
+
     func testSessionTailSeekParksRendererAndProxy() async throws {
         let (session, engine) = try await makeSession()
         defer { session.stop() }

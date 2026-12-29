@@ -1,7 +1,30 @@
+import CoreMedia
 import XCTest
 @testable import SyncnextHybrid
 
 final class HybridProxyClientRecoveryTests: XCTestCase {
+    func testDirectPlayCanOnlyResumeTheConfirmedPausedGeneration() {
+        let position = CMTime(value: 7_401_869, timescale: 1_000_000)
+        let reported = CMTime(value: 7_401, timescale: 1_000)
+        var selection = HybridProxyPausedSelection(generation: 5, landing: position)
+        XCTAssertFalse(selection.shouldResume(generation: 5, from: reported))
+        selection.observe(isPlay: true)
+        XCTAssertTrue(selection.shouldResume(generation: 5, from: reported))
+        XCTAssertFalse(selection.shouldResume(generation: 6, from: reported))
+        XCTAssertFalse(selection.shouldResume(generation: 5, from: CMTime(value: 7_402, timescale: 1_000)))
+        XCTAssertFalse(selection.shouldResume(generation: 5, from: .invalid))
+        selection.observe(isPlay: false)
+        XCTAssertFalse(selection.shouldResume(generation: 5, from: reported))
+    }
+
+    func testScrubbingBeforePlayPreservesAVKitNavigationEvenAtTheOldPosition() {
+        let position = CMTime(value: 36_000, timescale: 1_000)
+        var selection = HybridProxyPausedSelection(generation: 2, landing: position)
+        selection.observe(isPlay: false)
+        selection.observe(isPlay: true)
+        XCTAssertFalse(selection.shouldResume(generation: 2, from: position))
+    }
+
     private var recovery = HybridProxyClientRecovery.idle
 
     private func sample(

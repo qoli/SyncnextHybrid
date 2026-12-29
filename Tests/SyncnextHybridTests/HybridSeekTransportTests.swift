@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import AetherEngine
 @testable import SyncnextHybrid
@@ -56,6 +57,87 @@ final class HybridSeekEndPolicyTests: XCTestCase {
 
 @MainActor
 final class HybridSeekTransportTests: XCTestCase {
+    func testProgrammaticProxyAdoptsTheTicketOnceBeforeRestoringRate() async throws {
+        for (requested, landed, rate) in [(7.0, 6.0, Float(0)), (7.4, 8.0, Float(1.5))] {
+            let engine = RecordingSeekEngine()
+            engine.landingOffset = landed - requested
+            engine.clockAfterLanding = 2.25
+            let timeline = SeekTimeline(rate: rate)
+            let generation = timeline.begin(to: requested)
+            var accepted: [Double] = []
+            try await HybridSeekTransport.perform(
+                engine: engine, target: requested, intent: .position, proxyOrigin: .programmatic,
+                isCurrent: { timeline.isCurrent(generation) },
+                acceptLanding: { landing in
+                    XCTAssertEqual(engine.commands, [.seek(requested)])
+                    XCTAssertEqual(landing.renderer?.eventID, 1)
+                    accepted.append(try XCTUnwrap(landing.renderer?.time))
+                    return timeline.accept(landing, generation: generation)
+                }
+            )
+            XCTAssertEqual(accepted, [landed])
+            XCTAssertEqual(timeline.state.seekGeneration, generation)
+            XCTAssertEqual(timeline.state.currentTime, landed)
+            XCTAssertEqual(timeline.state.rate, rate)
+            XCTAssertEqual(engine.commands, rate == 0
+                ? [.seek(requested), .pause] : [.seek(requested), .rate(rate), .play])
+        }
+    }
+
+    func testExactAndNativePathsDoNotAdoptAProxyLanding() async throws {
+        let paths: [(HybridProxyNavigation.Origin?, HybridPlaybackSeekIntent)] = [
+            (.avKit, .position), (.programmatic, .automaticSkip), (nil, .position),
+        ]
+        for (origin, intent) in paths {
+            let engine = RecordingSeekEngine()
+            try await HybridSeekTransport.perform(
+                engine: engine, target: 7.4, intent: intent, proxyOrigin: origin,
+                isCurrent: { true }, acceptLanding: { landing in
+                    XCTAssertNil(landing.renderer)
+                    return .preserveTransport
+                }
+            )
+            XCTAssertEqual(engine.exactSeeks, [origin != nil])
+        }
+    }
+
+    func testOnlyMatchingProgrammaticTicketMayLandEvenAtSameTarget() throws {
+        var events = HybridProxySeekEvents(target: 7)
+        events.record(.init(id: 1, origin: .programmatic, outcome: .superseded, target: 7))
+        events.record(.init(id: 2, origin: .pictureInPicture, outcome: .began, target: 7))
+        events.record(.init(id: 3, origin: .programmatic, outcome: .began, target: 9))
+        events.record(.init(id: 4, origin: .programmatic, outcome: .began, target: 7))
+        events.record(.init(id: 1, origin: .programmatic, outcome: .landed(renderedTime: 8), target: 7))
+        events.record(.init(id: 4, origin: .programmatic, outcome: .landed(renderedTime: 8), target: 9))
+        XCTAssertThrowsError(try events.landing())
+        events.record(.init(id: 4, origin: .programmatic, outcome: .landed(renderedTime: 6), target: 7))
+        events.record(.init(id: 4, origin: .programmatic, outcome: .landed(renderedTime: 8), target: 7))
+        XCTAssertEqual(try events.landing(), .init(eventID: 4, time: 6))
+    }
+
+    func testMissingFailedAndInvalidLandingsCannotUseClockOrTarget() async throws {
+        for outcome: SeekEvent.Outcome? in [
+            nil, .rejected(.sourceNotSeekable), .stalled, .superseded,
+            .landed(renderedTime: .nan), .landed(renderedTime: -1), .landed(renderedTime: .infinity),
+        ] {
+            let engine = RecordingSeekEngine()
+            engine.emitActualLanding = false
+            engine.otherOutcome = outcome
+            do {
+                try await HybridSeekTransport.perform(
+                    engine: engine, target: 7, intent: .position, proxyOrigin: .programmatic,
+                    isCurrent: { true }, acceptLanding: { _ in
+                        XCTFail("Unconfirmed position")
+                        return .restoreRate(1)
+                    }
+                )
+                XCTFail("Expected a seek failure")
+            } catch is HybridProxySeekEvents.Failure {
+                XCTAssertEqual(engine.commands, [.seek(7)])
+            }
+        }
+    }
+
     func testAVKitNavigationResumesPausedTimelineAfterLanding() async throws {
         let engine = RecordingSeekEngine()
         let timeline = SeekTimeline(rate: 0)
@@ -300,6 +382,38 @@ final class HybridSeekTransportTests: XCTestCase {
         XCTAssertFalse(timeline.authority.completeSeek(generation: firstGeneration, uptime: 0))
     }
 
+    func testSupersededProxyPositionCannotPublishOrRestoreRateAfterNewerLanding() async throws {
+        let engine = RecordingSeekEngine()
+        engine.suspendSeeks = true
+        let timeline = SeekTimeline()
+        var starts = engine.seekStarts.makeAsyncIterator()
+        let firstGeneration = timeline.begin(to: 7)
+        let first = Task {
+            try await HybridSeekTransport.perform(
+                engine: engine, target: 7, intent: .position, proxyOrigin: .programmatic,
+                isCurrent: { timeline.isCurrent(firstGeneration) },
+                acceptLanding: { _ in
+                    XCTFail("Stale renderer landing")
+                    return .superseded
+                }
+            )
+        }
+        _ = await starts.next()
+        let secondGeneration = timeline.begin(to: 7.4)
+        engine.suspendSeeks = false
+        engine.landingOffset = 0.6
+        try await HybridSeekTransport.perform(
+            engine: engine, target: 7.4, intent: .position, proxyOrigin: .programmatic,
+            isCurrent: { timeline.isCurrent(secondGeneration) },
+            acceptLanding: { timeline.accept($0, generation: secondGeneration) }
+        )
+        engine.finishSeek(to: 7)
+        let stale = try await first.value
+        XCTAssertNil(stale)
+        XCTAssertEqual(timeline.state.currentTime, 8)
+        XCTAssertEqual(engine.commands, [.seek(7), .seek(7.4), .rate(1), .play])
+    }
+
     func testTerminalRendererIsReopenedBeforeExplicitReplay() async throws {
         let engine = RecordingSeekEngine()
         engine.hybridHasEnded = true
@@ -341,6 +455,26 @@ final class HybridSeekTransportTests: XCTestCase {
         XCTAssertEqual(engine.currentTime, 1_343.34, accuracy: 0.000_001)
         XCTAssertEqual(engine.state, .paused)
     }
+
+    func testPinnedAetherPublishesPositionOnProxyTicketBeforeReturn() async throws {
+        let engine = try AetherEngine()
+        engine.duration = 90
+        engine.state = .playing
+        var tickets = [UInt64]()
+        for target in [7.4, 7.4, 89.9, 0] {
+            try await HybridSeekTransport.perform(
+                engine: engine, target: target, intent: .position, proxyOrigin: .programmatic,
+                isCurrent: { true },
+                acceptLanding: { landing in
+                    let renderer = try XCTUnwrap(landing.renderer)
+                    XCTAssertEqual(renderer.time, target, accuracy: 0.000_001)
+                    tickets.append(renderer.eventID)
+                    return .restoreRate(0)
+                }
+            )
+        }
+        XCTAssertEqual(Set(tickets).count, 4)
+    }
 }
 
 @MainActor
@@ -367,10 +501,13 @@ private final class SeekTimeline {
     }
 
     func accept(
-        _ disposition: HybridSeekEndDisposition,
+        _ landing: HybridSeekTransport.Landing,
         generation: UInt64
     ) -> HybridSeekTransport.Completion {
-        guard isCurrent(generation) else { return .superseded }
+        guard authority.acknowledgeSeekResponse(
+            generation: generation, renderedTime: landing.renderer?.time, uptime: 0
+        ) else { return .superseded }
+        let disposition = landing.disposition
         switch disposition {
         case .completed:
             _ = authority.completeSeek(generation: generation, uptime: 0)
@@ -401,7 +538,12 @@ private final class RecordingSeekEngine: HybridSeekEngine {
     var reloadFails = false
     var suspendSeeks = false
     var landingOffset = 0.0
+    var clockAfterLanding: Double?
+    var emitActualLanding = true
+    var otherOutcome: SeekEvent.Outcome?
     var exactSeeks: [Bool] = []
+    private let events = PassthroughSubject<SeekEvent, Never>()
+    var seekEvents: AnyPublisher<SeekEvent, Never> { events.eraseToAnyPublisher() }
     let seekStarts: AsyncStream<Double>
     private let starts: AsyncStream<Double>.Continuation
     private var seeks: [Double: CheckedContinuation<Void, Never>] = [:]
@@ -416,14 +558,22 @@ private final class RecordingSeekEngine: HybridSeekEngine {
         exactSeeks.append(exact)
         generation += 1
         let operation = generation
+        events.send(.init(id: UInt64(operation), origin: .programmatic, outcome: .began, target: seconds))
         if suspendSeeks {
             await withCheckedContinuation { continuation in
                 seeks[seconds] = continuation
                 starts.yield(seconds)
             }
         }
-        guard operation == generation else { return }
+        guard operation == generation else {
+            events.send(.init(id: UInt64(operation), origin: .programmatic, outcome: .superseded, target: seconds))
+            return
+        }
         currentTime = seconds + landingOffset
+        if let outcome = emitActualLanding ? .landed(renderedTime: currentTime) : otherOutcome {
+            events.send(.init(id: UInt64(operation), origin: .programmatic, outcome: outcome, target: seconds))
+        }
+        if let clockAfterLanding { currentTime = clockAfterLanding }
         if HybridSeekEndPolicy.isAtEnd(time: currentTime, duration: duration, isLive: false) {
             isPlaying = false
         }

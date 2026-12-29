@@ -39,6 +39,7 @@ targets:
       - Tests
       - ../../Tests/SyncnextHybridTests/HybridOptionalComponentsTests.swift
       - ../../AetherEngine/Tests/AetherEngineTests/APACEncoderTests.swift
+      - ../../AetherEngine/Tests/AetherEngineTests/APACTestDecoding.swift
       - ../../AetherEngine/Tests/AetherEngineTests/SpatialObjectRenderingTests.swift
       - ../../AetherEngine/Tests/AetherEngineTests/TrueHDObjectMetadataMappingTests.swift
       - ../../AetherEngine/Tests/AetherEngineTests/DTSXObjectMetadataMappingTests.swift
