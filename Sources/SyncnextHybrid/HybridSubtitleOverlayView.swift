@@ -6,6 +6,7 @@ import UIKit
 /// It is separate from AetherPlayerView, which owns only the video layer.
 @MainActor
 final class HybridSubtitleOverlayView: UIView {
+    private weak var translation: (any HybridSubtitleTranslation)?
     private var activeCues: [SubtitleCue] = []
     private var videoSize: CGSize = .zero
     private var cueViews: [UIView] = []
@@ -26,8 +27,10 @@ final class HybridSubtitleOverlayView: UIView {
         cues: [SubtitleCue],
         sourceTime: Double,
         videoSize: CGSize,
-        cuesChanged: Bool = false
+        cuesChanged: Bool = false,
+        translation: (any HybridSubtitleTranslation)? = nil
     ) {
+        self.translation = translation
         if self.videoSize != videoSize {
             self.videoSize = videoSize
             setNeedsLayout()
@@ -154,6 +157,13 @@ final class HybridSubtitleOverlayView: UIView {
                 attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
             result.append(NSAttributedString(string: run.text, attributes: attributes))
+        }
+        if let text = translation?.text(for: cue.id) {
+            result.append(NSAttributedString(string: "\n" + text, attributes: [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .medium),
+                .foregroundColor: UIColor.white,
+                .paragraphStyle: paragraph
+            ]))
         }
         return result
     }

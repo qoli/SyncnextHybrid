@@ -8,6 +8,17 @@ import Foundation
 import MediaPlayer
 import UIKit
 
+/// The host supplies optional translations for decoded external text. The engine
+/// retains ownership of the original cues, timing, styling and track selection.
+@MainActor
+public protocol HybridSubtitleTranslation: AnyObject {
+    func select(track: HybridMediaTrack?, cues: [SubtitleCue])
+    func update(time: Double)
+    func text(for id: Int) -> String?
+    func menu(options: UIMenu.Options) -> UIMenu?
+    func stop()
+}
+
 @MainActor
 public final class HybridPlaybackSession:
     NSObject,
@@ -263,6 +274,7 @@ public final class HybridPlaybackSession:
         let recommendedTitle: String?
         let recommendedItems: ((URL?) -> [UIMenuElement])?
     }
+    private var translation: (any HybridSubtitleTranslation)?
     private var subtitleMenuConfiguration: SubtitleMenuConfiguration?
     private var downloadedSubtitleTracks: [Int: HybridExternalSubtitle] = [:]
     private var observations = Set<AnyCancellable>()
@@ -1678,6 +1690,25 @@ public final class HybridPlaybackSession:
         }
     }
 
+    public func configureSubtitleTranslation(_ provider: (any HybridSubtitleTranslation)?) {
+        translation?.stop()
+        translation = provider
+        refreshTranslationSource()
+        refreshTrackMenus()
+        updateSubtitleOverlay(cuesChanged: true)
+    }
+
+    private func refreshTranslationSource() {
+        guard let translation, !stopped else { return }
+        let track = selectedSubtitleTrack
+        let external = track?.isExternal == true && !engine.isLive
+        translation.select(track: external ? track : nil, cues: external ? engine.subtitleCues : [])
+    }
+
+    public func refreshSubtitleTranslation() {
+        updateSubtitleOverlay(cuesChanged: true)
+    }
+
     public func configureSubtitleMenu(
         embeddedTitle: String, onlineTitle: String, offTitle: String,
         recommendedTitle: String? = nil,
@@ -1696,6 +1727,8 @@ public final class HybridPlaybackSession:
             return
         }
         stopped = true
+        translation?.stop()
+        translation = nil
         binauralItemPolicy.update(nil)
         hlsSurroundTask?.cancel()
         hlsSurroundTask = nil
@@ -1784,7 +1817,13 @@ public final class HybridPlaybackSession:
         engine.$subtitleCues
             .sink { [weak self] _ in
                 Task { @MainActor in
-                    self?.updateSubtitleOverlay(cuesChanged: true)
+                    guard let self, !self.stopped else { return }
+                    if self.translation != nil, !self.engine.isLive,
+                       self.engine.subtitleTracks.contains(where: { $0.id == self.engine.activeSubtitleTrackIndex && $0.isExternal }) {
+                        self.refreshTranslationSource()
+                        self.refreshTrackMenus()
+                    }
+                    self.updateSubtitleOverlay(cuesChanged: true)
                 }
             }
             .store(in: &observations)
@@ -1924,6 +1963,8 @@ public final class HybridPlaybackSession:
         engine.$activeSubtitleTrackIndex
             .sink { [weak self] _ in
                 Task { @MainActor in
+                    self?.refreshTranslationSource()
+                    self?.updateSubtitleOverlay(cuesChanged: true)
                     self?.refreshMenusAndSnapshot()
                 }
             }
@@ -2132,6 +2173,7 @@ public final class HybridPlaybackSession:
     }
 
     private func updateSubtitleOverlay(cuesChanged: Bool = false) {
+        translation?.update(time: engine.sourceTime)
         subtitleOverlay.update(
             cues: engine.subtitleCues,
             sourceTime: engine.sourceTime,
@@ -2139,7 +2181,7 @@ public final class HybridPlaybackSession:
                 width: Double(engine.sourceVideoWidth) * engine.sourceVideoPixelAspectRatio,
                 height: Double(engine.sourceVideoHeight)
             ),
-            cuesChanged: cuesChanged
+            cuesChanged: cuesChanged, translation: translation
         )
     }
 
@@ -2934,6 +2976,7 @@ public final class HybridPlaybackSession:
                     UIMenu(title: configuration.embeddedTitle, options: groupOptions, children: [off] + embedded),
                     online,
                 ]
+                if let menu = translation?.menu(options: groupOptions) { groups.append(menu) }
                 children = groups
                 options = []
             } else {
